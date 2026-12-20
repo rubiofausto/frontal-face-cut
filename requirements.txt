@@ -1,0 +1,6 @@
+onnxruntime-gpu[cuda,cudnn]==1.32.0
+opencv-python
+numpy
+PySide6
+python-mpv
+tensorrt-cu13-libs==10.16.1.11

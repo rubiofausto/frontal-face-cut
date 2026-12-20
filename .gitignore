@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+cache/
+bin/
+models/*
+!models/README.md
+*.lnk
+prof
+*.mp4
+*.mov
+*.mkv
