@@ -8,6 +8,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF, QRadialGradient
 from PySide6.QtWidgets import QWidget
 
+from .lang import L
+
 NU, NV = 48, 28
 LIGHT = np.array([-0.25, -0.35, 1.0]) / np.linalg.norm([-0.25, -0.35, 1.0])
 SKIN, HAIR = np.array([250, 212, 182.0]), np.array([96, 66, 48.0])
@@ -126,9 +128,9 @@ class HeadPose(QWidget):
         self.timer.setInterval(16)
         self.timer.timeout.connect(self._tick)
         self.demo_id = 0
-        self.setFixedHeight(190)
+        self.setFixedHeight(150)
         self.setCursor(Qt.OpenHandCursor)
-        self.setToolTip("按住人头拖：左右拖改侧脸，上下拖改低头/抬头")
+        self.setToolTip(L("按住人头拖：左右拖改侧脸，上下拖改低头/抬头", "Drag the head: left/right sets the side turn, up/down sets the tilt"))
 
     # ---------------------------------------------------------------- 对外
     def set_limits(self, yaw, pitch, show=None):
@@ -324,7 +326,7 @@ class HeadPose(QWidget):
             self._arrow(p, cx, 11, -90)
             self._arrow(p, cx, h - 11, 90)
         if self.drag and self.drag.get("axis"):
-            txt = f"侧脸 {self.lim_y}°" if self.drag["axis"] == "y" else f"{'低头' if b >= 0 else '抬头'} {self.lim_p}°"
+            txt = L(f"侧脸 {self.lim_y}°", f"side {self.lim_y}°") if self.drag["axis"] == "y" else L(f"{'低头' if b >= 0 else '抬头'} {self.lim_p}°", f"{'down' if b >= 0 else 'up'} {self.lim_p}°")
             f = QFont(self.font())
             f.setPixelSize(13)
             f.setBold(True)

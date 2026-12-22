@@ -24,6 +24,8 @@ if _TRT_DIR.exists():
         os.add_dll_directory(str(_TRT_DIR))
 
 import onnxruntime as ort  # noqa: E402
+
+from .lang import L, UserError
 # 注意：不在这里预加载 CUDA 库（约 1.3GB）。主界面用不到，只在识别进程里加载（见 _worker_init），开软件更快。
 
 MODELS = ROOT / "models"
@@ -127,7 +129,7 @@ def gpu_ok() -> bool:
 def accel_name() -> str:
     if not gpu_ok():
         return "CPU"
-    return "显卡 TensorRT" if USE_TRT else "显卡 CUDA"
+    return L("显卡 TensorRT", "GPU TensorRT") if USE_TRT else L("显卡 CUDA", "GPU CUDA")
 
 
 def trt_cache_dir() -> Path:
@@ -293,6 +295,7 @@ CPU_SHARE = 0.0      # 这部分片段用 CPU 解码（实测和识别抢 CPU，
 CPU_DEC_THREADS = 4
 _MODELS = None       # 子进程里的模型
 _PREP = None         # 子进程里的显卡预处理 ((w, h), Prep)
+_COUNT = None        # 子进程里：各进程共用的计数 [已看帧数, 找到的人脸数]，让进度边看边走
 
 
 class Models:
@@ -323,8 +326,9 @@ def _blocking_sync():
             pass
 
 
-def _worker_init(portrait):
-    global _MODELS, cv2
+def _worker_init(portrait, count):
+    global _MODELS, _COUNT, cv2
+    _COUNT = count
     import cv2
     import multiprocessing as mp
     import threading
@@ -409,6 +413,9 @@ def _worker_chunk(video, w, h, i0, count, fps, scale, gpu_first=True):
             if r is not None:
                 faces.append((i0 + k, r))
             n = k + 1
+            with _COUNT.get_lock():
+                _COUNT[0] += 1
+                _COUNT[1] += len(r[0]) if r is not None else 0
         try:
             sigs = np.fromfile(sig_path, np.uint8)
             sigs = sigs[:len(sigs) // (18 * 32 * 3) * (18 * 32 * 3)].reshape(-1, 18, 32, 3)[:count * STEP]
@@ -441,8 +448,10 @@ class Analyzer:
             self._shutdown()
             import multiprocessing as mp
             from concurrent.futures import ProcessPoolExecutor
-            pool = ProcessPoolExecutor(WORKERS, mp_context=mp.get_context("spawn"),
-                                       initializer=_worker_init, initargs=(portrait,))
+            ctx = mp.get_context("spawn")
+            self.count = ctx.Array("q", 2)
+            pool = ProcessPoolExecutor(WORKERS, mp_context=ctx,
+                                       initializer=_worker_init, initargs=(portrait, self.count))
             self.pool, self.portrait = pool, portrait
             try:
                 # 等所有进程把模型加载好，避免第一段计时不准
@@ -490,6 +499,8 @@ class Analyzer:
         fps = SAMPLE_FPS
         total = int(np.ceil(max(info.duration, 1 / fps) * fps))
         step = int(CHUNK_SEC * fps)
+        count = self.count
+        count[0] = count[1] = 0
         t0 = time.perf_counter()
         starts = list(range(0, total, step))
         futs = {self.pool.submit(_worker_chunk, video, info.width, info.height, i0, min(step, total - i0), fps, scale,
@@ -517,15 +528,17 @@ class Analyzer:
                         results[idx] = r
                         nfaces += len(r[0])
             if progress:
-                sec = done_frames / fps
-                progress(min(sec, info.duration), info.duration, sec / max(time.perf_counter() - t0, 1e-6), nfaces)
+                # 整段看完才有结果，但进度按各进程实时看到的帧数走（个别段帧数不足时以看完的段为准）
+                live = min(max(done_frames, count[0]), total if not pending else total - 1)
+                sec = live / fps
+                progress(min(sec, info.duration), info.duration, sec / max(time.perf_counter() - t0, 1e-6), max(nfaces, count[1]))
             if stop():
                 for f in pending:
                     f.cancel()
                 raise InterruptedError("已取消")
         n = int(np.max(np.where(seen)[0])) + 1 if seen.any() else 0
         if n == 0:
-            raise RuntimeError("读不到视频画面，文件可能损坏或格式不支持")
+            raise UserError(L("读不到视频画面，文件可能损坏或格式不支持", "No picture could be read. The file may be damaged or its format is not supported"))
         nc = n * STEP
         sig = sigs[:nc].astype(np.float32)
         diffs = np.zeros(nc, np.float32)

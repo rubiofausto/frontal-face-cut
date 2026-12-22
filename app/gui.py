@@ -12,18 +12,19 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QLibraryInfo, QObject, QPointF, QRectF, Qt, QThread, QTimer, QTranslator, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
 from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QDoubleSpinBox,
                                QFileDialog, QFrame, QGraphicsBlurEffect, QGraphicsOpacityEffect, QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QMainWindow, QSizePolicy,
                                QMessageBox, QProgressBar, QProxyStyle, QPushButton, QScrollArea, QSlider, QSpinBox, QStyle,
-                               QStackedWidget, QVBoxLayout, QWidget)
+                               QStackedWidget, QToolTip, QVBoxLayout, QWidget)
 
 from . import rules as R
 from .engine import NO_WINDOW, ROOT, Analyzer, VideoInfo, accel_name, cache_dir, cache_path, probe, trt_ready
 from .export import part_paths
 from .headpose import HeadPose
+from .lang import L, UserError, many, set_lang
 
 OUT_ROOT = str(Path.home() / "Videos" / "正脸剪辑2")   # 默认导出文件夹
 
@@ -71,7 +72,11 @@ QPushButton#big:hover { background: #5a9dfd; }
 QPushButton#big:disabled { background: #2a3340; color: #565E6A; }
 QPushButton#ghost { background: transparent; }
 QPushButton#seg { border-radius: 0; border: none; border-right: 1px solid #2E3642; padding: 6px 0; color: #9AA6B5; font-size: 12px; }
-QPushButton#seg:checked { background: #1e2f4a; color: #EEF1F5; }
+QPushButton#seg:checked { background: #3D8BFD; color: #FFFFFF; font-weight: bold; }
+QPushButton#fold { background: transparent; color: #9AA6B5; border: 1px dashed #2E3642; padding: 5px 10px; text-align: left; font-size: 12px; }
+QLabel#key { background: #222831; border: 1px solid #3a4554; border-radius: 4px; padding: 1px 6px; font-size: 12px; }
+QFrame#pop { background: #1d222a; border: 1px solid #3a4554; border-radius: 10px; }
+QWidget#empty { background: #0b0d10; border-radius: 6px; }
 QPushButton#tab { border: none; background: transparent; color: #9AA6B5; padding: 5px 14px; border-radius: 5px; }
 QPushButton#tab:checked { background: #3D8BFD; color: white; font-weight: bold; }
 QPushButton#cut { background: #2a1d22; border: 1px solid #5a2e36; border-radius: 8px; color: #ff9a9a; font-size: 15px; font-weight: bold; padding: 0 16px; }
@@ -167,10 +172,40 @@ class LazyPlayer:
 
 # ---------------------------------------------------------------- 后台任务
 
+def why(e):
+    """出错原因翻成人话。返回 (说明, 技术信息)，技术信息收在弹窗的“详细信息”里。"""
+    raw = str(e) or e.__class__.__name__
+    if isinstance(e, UserError):
+        return raw, ""
+    low = f"{e.__class__.__name__} {raw}".lower()
+    for keys, text in (
+            (("no space left", "errno 28", "winerror 112"), L("硬盘空间不够了。清出一些空间，或换个保存位置再试。", "The disk is full. Free some space or choose another location.")),
+            (("permission denied", "errno 13", "winerror 5]", "winerror 32"), L("文件写不进去：可能正被别的软件打开，或这个文件夹不让写入。关掉占用它的软件，或换个位置再试。",
+                                                              "The file can't be written. It may be open in another app, or the folder is read-only. Close that app or choose another location.")),
+            (("out of memory", "openencodesession", "no capable devices", "cuda_error", "brokenprocesspool"), L("显卡忙不过来或显存不够。关掉游戏等占显卡的软件，再试一次。",
+                                                              "The GPU is busy or out of memory. Close games and other GPU-heavy apps, then try again.")),
+            (("no such file", "errno 2]", "winerror 2]", "winerror 3]"), L("有文件找不到了。检查原视频还在不在，硬盘有没有接好。", "A file is missing. Check that the original video is still there and its drive is connected.")),
+            (("invalid data", "error while decoding", "moov atom"), L("原视频有损坏的地方，读不下去。换一个文件，或去掉出问题的片段再试。", "The original video is damaged. Try another file, or leave out the clip that fails."))):
+        if any(k in low for k in keys):
+            return text, raw
+    return L("中途出错了，再试一次；还不行就重启软件。", "Something went wrong. Try again, and restart the app if it keeps failing."), raw
+
+
+class WorkerThread(QThread):
+    """跑完 worker.run() 就自己结束的线程。"""
+
+    def __init__(self, worker, parent):
+        super().__init__(parent)
+        self.worker = worker
+
+    def run(self):
+        self.worker.run()
+
+
 class AnalyzeWorker(QObject):
     progress = Signal(float, float, float, int)
     done = Signal(object)
-    failed = Signal(str)
+    failed = Signal(str, str)   # 说明, 技术信息
 
     def __init__(self, analyzer, video):
         super().__init__()
@@ -179,11 +214,14 @@ class AnalyzeWorker(QObject):
 
     def run(self):
         try:
+            self.cached = cache_path(self.video).exists()
             d = self.analyzer.analyze(self.video, progress=lambda a, b, c, n: self.progress.emit(a, b, c, n),
                                       stop=lambda: self.cancel)
+            cuts = R.shot_cuts(d)
+            self.prep = cuts, R.tracks(d, cuts), R.people(d)   # 长视频要算一会儿，放后台不卡界面
             self.done.emit(d)
         except Exception as e:  # 把错误显示到界面上
-            self.failed.emit(str(e) or e.__class__.__name__)
+            self.failed.emit(*(("已取消", "") if self.cancel or isinstance(e, InterruptedError) else why(e)))
 
 
 class ThumbWorker(QObject):
@@ -216,7 +254,7 @@ class ThumbWorker(QObject):
 class ExportWorker(QObject):
     progress = Signal(float, str)
     done = Signal(str, float, object)
-    failed = Signal(str)
+    failed = Signal(str, str)   # 说明, 技术信息
 
     def __init__(self, video, segs, out, info, cuts=None, pick=None, merge=False):
         super().__init__()
@@ -234,7 +272,7 @@ class ExportWorker(QObject):
                                cuts=self.cuts, pick=self.pick, merge=self.merge)
             self.done.emit(enc, time.perf_counter() - t, outs)
         except Exception as e:
-            self.failed.emit(str(e) or e.__class__.__name__)
+            self.failed.emit(*(("已取消", "") if self.cancel or isinstance(e, InterruptedError) else why(e)))
 
 # ---------------------------------------------------------------- 小部件
 
@@ -294,13 +332,13 @@ def fbox(title=None):
 def human(sec) -> str:
     """说人话的时长：45 秒 / 3 分 20 秒 / 1 小时 5 分。"""
     if sec is None:
-        return "估算中…"
+        return L("估算中…", "estimating…")
     sec = int(max(0, round(sec)))
     if sec < 60:
-        return f"{sec} 秒"
+        return L(f"{sec} 秒", f"{sec}s")
     if sec < 3600:
-        return f"{sec // 60} 分 {sec % 60} 秒" if sec % 60 else f"{sec // 60} 分钟"
-    return f"{sec // 3600} 小时 {sec % 3600 // 60} 分"
+        return L(f"{sec // 60} 分 {sec % 60} 秒", f"{sec // 60}m {sec % 60}s") if sec % 60 else L(f"{sec // 60} 分钟", f"{sec // 60} min")
+    return L(f"{sec // 3600} 小时 {sec % 3600 // 60} 分", f"{sec // 3600}h {sec % 3600 // 60}m")
 
 
 def size_text(b) -> str:
@@ -351,6 +389,42 @@ class Clickable(QFrame):
             self.clicked.emit()
 
 
+class KeysPop(QFrame):
+    """「全部快捷键」小窗：单独一层窗口才能盖在视频画面上，点别处自动收起。"""
+    def __init__(self, parent):
+        super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.t_hide = 0.0
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        box = QFrame()
+        box.setObjectName("pop")
+        outer.addWidget(box)
+        g = QGridLayout(box)
+        g.setContentsMargins(18, 16, 18, 16)
+        g.setHorizontalSpacing(14)
+        g.setVerticalSpacing(9)
+        g.addWidget(label(L("快捷键", "Shortcuts"), "h"), 0, 0, 1, 2)
+        keys = ((L("空格", "Space"), L("播放 / 暂停", "Play / pause")), ("← →", L("前后 5 秒", "Back / forward 5 s")),
+                ("Shift + ← →", L("前后一帧", "Back / forward one frame")), ("C", L("在播放位置分割", "Split here")),
+                ("Ctrl + Z", L("撤销", "Undo")), ("Ctrl + Y", L("恢复", "Redo")),
+                ("Tab", L("成片预览 / 原片检查", "Preview / original")), ("M", L("静音", "Mute")))
+        for i, (k, t) in enumerate(keys, 1):
+            g.addWidget(label(k, "key"), i, 0, Qt.AlignLeft)
+            g.addWidget(label(t), i, 1)
+
+    def hideEvent(self, e):
+        self.t_hide = time.perf_counter()
+
+    def toggle(self, btn):
+        if time.perf_counter() - self.t_hide < 0.25:   # 点按钮本身已经让它收起了，别又弹出来
+            return
+        self.adjustSize()
+        p = btn.mapToGlobal(btn.rect().topLeft())
+        self.move(p.x(), p.y() - self.height() - 8)
+        self.show()
+
+
 class Mascot(QWidget):
     """等待动画：Q 版小机器人举着放大镜看胶片，看过的画面打 ✓ / ✕。只在显示时才动。"""
     MARKS = [1, 1, 2, 0, 1, 1, 1, 2, 1, 0, 1, 1, 2, 1]  # 1=正脸 2=侧脸 0=没人
@@ -359,7 +433,7 @@ class Mascot(QWidget):
         super().__init__()
         self.setFixedSize(420, 225)
         self.t = 0.0
-        self.text = "在找正脸…"
+        self.text = L("在找正脸…", "Finding faces…")
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._step)
 
@@ -524,7 +598,7 @@ class PersonCard(QFrame):
         self.selected = False
         self.share = person.share
         self.male = person.male
-        self.setToolTip(f"出现 {person.count} 次清楚正脸，占 {person.share:.0%}")
+        self.setToolTip(L(f"出现 {person.count} 次清楚正脸，占 {person.share:.0%}", f"{person.count} clear frontal shots, {person.share:.0%} of all"))
 
     def set_pix(self, pix):
         self.pix = pix
@@ -552,7 +626,7 @@ class PersonCard(QFrame):
         p.setPen(QColor("#EEF1F5"))
         p.setFont(QFont("Microsoft YaHei", 8))
         txt = QRectF(6, self.height() - 21, self.width() - 12, 19)
-        p.drawText(txt, Qt.AlignVCenter | Qt.AlignLeft, f"人物 {self.idx + 1}")
+        p.drawText(txt, Qt.AlignVCenter | Qt.AlignLeft, L(f"人物 {self.idx + 1}", f"Face {self.idx + 1}"))
         p.drawText(txt, Qt.AlignVCenter | Qt.AlignRight, f"{self.share:.0%}")
         # 性别
         p.setPen(Qt.NoPen)
@@ -571,7 +645,7 @@ class PersonCard(QFrame):
             p.drawRoundedRect(QRectF(4, 4, 36, 16), 4, 4)
             p.setPen(QColor("white"))
             p.setFont(QFont("Microsoft YaHei", 7, QFont.Bold))
-            p.drawText(QRectF(4, 4, 36, 16), Qt.AlignCenter, "✓目标")
+            p.drawText(QRectF(4, 4, 36, 16), Qt.AlignCenter, L("✓目标", "Target"))
 
 
 class Timeline(QWidget):
@@ -688,6 +762,7 @@ class CutBar(QWidget):
         self.cuts = []          # 成片秒数
         self.off = []           # 不导出的段 [(开始, 结束)] 成片秒数
         self.show_cuts = False
+        self.locked = False     # 导出中：只能跳转，不能改分割和段
         self._drag = None       # None / "seek" / 竖线序号
         self._badges = []       # [(QRectF, 段序号)] 画的时候记下
         self.badge_tip = None   # 回调：段序号 -> 提示文字
@@ -716,7 +791,7 @@ class CutBar(QWidget):
         return max(0.0, min(self._max / 10, (x - 11) / max(1, self.width() - 22) * self._max / 10))
 
     def _hit_cut(self, pos):
-        if not self.show_cuts:
+        if not self.show_cuts or self.locked:
             return None
         for i, c in enumerate(self.cuts):
             if abs(pos.x() - self._x(c)) <= 6:
@@ -724,7 +799,7 @@ class CutBar(QWidget):
         return None
 
     def _hit_badge(self, pos):
-        if not self.show_cuts:
+        if not self.show_cuts or self.locked:
             return None
         return next((k for r, k in self._badges if r.adjusted(-2, -2, 2, 2).contains(pos)), None)
 
@@ -772,8 +847,8 @@ class CutBar(QWidget):
             if (b if b is not None else -1) != self._hover:
                 self._hover = b if b is not None else -1
                 self.badge_hover.emit(self._hover)
-            self.setToolTip("拖动微调分割位置（画面跟着动），右键删掉这次分割" if on else
-                            (self.badge_tip(b) if self.badge_tip else "点一下：要 / 不要这一段") if bd else "")
+            self.setToolTip(L("拖动微调分割位置（画面跟着动），右键删掉这次分割", "Drag to move this split (the picture follows). Right-click to remove it") if on else
+                            (self.badge_tip(b) if self.badge_tip else L("点一下：要 / 不要这一段", "Click to keep / skip this part")) if bd else "")
 
     def leaveEvent(self, e):
         if self._hover != -1:
@@ -855,97 +930,128 @@ class CutBar(QWidget):
         p.drawEllipse(QPointF(x, T + H / 2), 10, 10)
 
 
-class SegCard(QFrame):
+class SegCard(QWidget):
     """片段卡片。左边整条是勾选开关（点它勾选/取消，按住上下拖可连续改，Shift+点选一整段）；点其他地方跳过去看。"""
     toggle_press = Signal(int, bool)   # 序号, 是否按着 Shift
     drag_to = Signal(object)           # 按住开关拖动时的全局坐标
     drag_end = Signal()
     clicked = Signal(int)
 
+    # 整张卡片自己画，不用一堆小部件拼：几百张卡片时重建、勾选都快很多
+    TG = QRectF(1, 1, 52, 78)      # 左边勾选区
+    THUMB = QRectF(63, 8, 112, 63)
+
     def __init__(self, idx, seg: R.Segment):
         super().__init__()
-        self.setObjectName("card")
-        self.idx = idx
         self.setFixedHeight(80)
         self.setCursor(Qt.PointingHandCursor)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(1, 1, 8, 1)
-        lay.setSpacing(10)
-        self.tg = QFrame()
-        self.tg.setObjectName("tg")
-        self.tg.setFixedWidth(52)
-        self.tg.setToolTip("点击勾选/取消；按住上下拖动可连续勾选；Shift+点击选一整段")
-        tl = QVBoxLayout(self.tg)
-        tl.setAlignment(Qt.AlignCenter)
-        self.box = QLabel()
-        self.box.setFixedSize(26, 26)
-        self.box.setAlignment(Qt.AlignCenter)
-        tl.addWidget(self.box)
-        self.thumb = QLabel()
-        self.thumb.setFixedSize(112, 63)
-        self.thumb.setStyleSheet("background:#0b0d10; border-radius:4px;")
-        self.fade = QGraphicsOpacityEffect(self.thumb)
-        self.thumb.setGraphicsEffect(self.fade)
-        col = QVBoxLayout()
-        col.setSpacing(2)
-        col.setContentsMargins(0, 6, 0, 6)
-        self.title = label(f"<b>#{idx + 1}</b>  {fmt(seg.start)} – {fmt(seg.end)}")
-        self.sub_text = f"{seg.length:.1f}秒 · 正脸 {seg.frontal:.0%}"
-        self.sub = label(self.sub_text, "muted")
+        self.span = self.pix = None
+        self.bind(idx, seg)
+
+    def bind(self, idx, seg: R.Segment):
+        """换成显示另一个片段：改规则时旧卡片接着用，不用拆了重建。"""
+        if self.span != (seg.start, seg.end):
+            self.span, self.pix = (seg.start, seg.end), None
+        self.idx = idx
+        self.title = (f"#{idx + 1}", f"  {fmt(seg.start)} – {fmt(seg.end)}")
+        self.sub_text = L(f"{seg.length:.1f}秒 · 正脸 {seg.frontal:.0%}", f"{seg.length:.1f}s · frontal {seg.frontal:.0%}")
         self.span_tag = ""
-        self.state = label("", "muted")
-        col.addWidget(self.title)
-        col.addWidget(self.sub)
-        col.addWidget(self.state)
-        lay.addWidget(self.tg)
-        lay.addWidget(self.thumb)
-        lay.addLayout(col, 1)
+        self.keep = seg.keep
         self.cur = False
         self._down = False
-        self.set_keep(seg.keep)
+        self.update()
+
+    def set_pix(self, pix):
+        self.pix = pix
+        self.update()
 
     def set_keep(self, v):
         self.keep = v
-        self.tg.setStyleSheet(f"QFrame#tg {{ background:{'#15301f' if v else '#1a1f27'}; border:none; border-right:1px solid #2E3642;"
-                              " border-top-left-radius:7px; border-bottom-left-radius:7px; }")
-        if v:
-            self.box.setText("✓")
-            self.box.setStyleSheet("background:#3DDC97; border:2px solid #3DDC97; border-radius:7px; color:#063;"
-                                   " font-weight:bold; font-size:16px;")
-        else:
-            self.box.setText("")
-            self.box.setStyleSheet("background:transparent; border:2px solid #4a5462; border-radius:7px;")
-        self.fade.setOpacity(1.0 if v else 0.45)
-        for l in (self.title, self.sub):
-            l.setStyleSheet("" if v else "color:#6b7482;")
-        self._state()
+        self.update()
 
     def set_span(self, tag):
         """片段被分割线切开时标出来：「后半在第 2 段」。"""
         if tag != self.span_tag:
             self.span_tag = tag
-            self._state()
-
-    def _state(self):
-        tag = f"<span style='color:#F2A33A'>{self.span_tag}</span>　" if self.span_tag else ""
-        if not self.keep:
-            self.state.setText(tag + "<span style='color:#6b7482'>未选</span>")
-        elif self.cur:
-            self.state.setText(tag + "<span style='color:#3DDC97'>● 播放中</span>")
-        else:
-            self.state.setText(tag)
+            self.update()
 
     def set_current(self, v):
         if self.cur != v:
             self.cur = v
-            self.setProperty("cur", v)
-            repolish(self)
-            self._state()
+            self.update()
+
+    def event(self, e):
+        if e.type() == QEvent.ToolTip:
+            if self.TG.contains(QPointF(e.pos())):
+                QToolTip.showText(e.globalPos(), L("点击勾选/取消；按住上下拖动可连续勾选；Shift+点击选一整段", "Click to select. Hold and drag to select several. Shift+click selects a range"), self)
+            else:
+                QToolTip.hideText()
+            return True
+        return super().event(e)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        edge = QPainterPath()
+        edge.addRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 8, 8)
+        p.fillPath(edge, QColor("#162236" if self.cur else "#14171c"))
+        p.save()
+        p.setClipPath(edge)
+        p.fillRect(self.TG, QColor("#15301f" if self.keep else "#1a1f27"))
+        p.fillRect(QRectF(self.TG.right() - 1, 1, 1, 78), QColor("#2E3642"))
+        p.restore()
+        p.setPen(QPen(QColor("#3D8BFD" if self.cur else "#2E3642"), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(edge)
+        font = QFont("Microsoft YaHei")
+        box = QRectF(14, 27, 26, 26)
+        if self.keep:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#3DDC97"))
+            p.drawRoundedRect(box, 7, 7)
+            font.setPixelSize(16)
+            font.setBold(True)
+            p.setFont(font)
+            p.setPen(QColor("#006633"))
+            p.drawText(box, Qt.AlignCenter, "✓")
+        else:
+            p.setPen(QPen(QColor("#4a5462"), 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(box.adjusted(1, 1, -1, -1), 6, 6)
+        p.setOpacity(1.0 if self.keep else 0.45)
+        clip = QPainterPath()
+        clip.addRoundedRect(self.THUMB, 4, 4)
+        p.fillPath(clip, QColor("#0b0d10"))
+        if self.pix is not None:
+            p.drawPixmap(self.THUMB, self.pix, QRectF(self.pix.rect()))
+        p.setOpacity(1.0)
+
+        def line(y, size, runs):
+            x = 185.0
+            for text, color, bold in runs:
+                font.setPixelSize(size)
+                font.setBold(bold)
+                p.setFont(font)
+                p.setPen(QColor(color))
+                w = p.fontMetrics().horizontalAdvance(text)
+                p.drawText(QRectF(x, y, w + 4, 22), Qt.AlignLeft | Qt.AlignVCenter, text)
+                x += w
+
+        c = "#EEF1F5" if self.keep else "#6b7482"
+        line(7, 13, [(self.title[0], c, True), (self.title[1], c, False)])
+        line(29, 12, [(self.sub_text, "#9AA6B5" if self.keep else "#6b7482", False)])
+        runs = [(self.span_tag + "　", "#F2A33A", False)] if self.span_tag else []
+        if not self.keep:
+            runs.append((L("未选", "Not selected"), "#6b7482", False))
+        elif self.cur:
+            runs.append((L("● 播放中", "● Playing"), "#3DDC97", False))
+        line(51, 12, runs)
 
     def mousePressEvent(self, e):
         if e.button() != Qt.LeftButton:
             return
-        if self.tg.geometry().contains(e.position().toPoint()):
+        if self.TG.contains(e.position()):
             self._down = True
             self.toggle_press.emit(self.idx, bool(e.modifiers() & Qt.ShiftModifier))
         else:
@@ -1000,17 +1106,17 @@ class GroupHeader(QFrame):
         self.title = QLabel()
         self.info = QLabel()
         self.sw = Switch()
-        self.sw.setToolTip("要 / 不要这一段（和点进度条上的段号一样）")
+        self.sw.setToolTip(L("要 / 不要这一段（和点进度条上的段号一样）", "Keep / skip this part (same as clicking its number on the progress bar)"))
         self.chev = QLabel()
         self.chev.setFixedWidth(18)
         self.chev.setAlignment(Qt.AlignCenter)
-        self.chev.setToolTip("收起 / 展开")
+        self.chev.setToolTip(L("收起 / 展开", "Collapse / expand"))
         for w in (self.num, self.title, self.info):
             lay.addWidget(w)
         lay.addStretch()
         lay.addWidget(self.sw)
         lay.addWidget(self.chev)
-        self.setToolTip("点一下：跳到这段开头")
+        self.setToolTip(L("点一下：跳到这段开头", "Click to jump to the start of this part"))
 
     def set_data(self, idx, title, info, on, folded, hot):
         self.idx = idx
@@ -1049,7 +1155,7 @@ class GroupHeader(QFrame):
 class Main(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("正脸剪辑")
+        self.setWindowTitle(L("正脸剪辑", "Frontal Face Cut"))
         icon = ROOT / "assets" / "zhenglian.ico"
         if icon.exists():
             self.setWindowIcon(QIcon(str(icon)))
@@ -1057,6 +1163,10 @@ class Main(QMainWindow):
         self.setMinimumSize(1400, 860)   # 再小三栏会挤坏（按钮文字被压没、头像重叠）
         self.setAcceptDrops(True)
         self.settings = load_settings()
+        self.ana_info = (False, 0.0)
+        self.video_w = None
+        self.player = LazyPlayer(self._make_player)
+        apply_lang(self.settings.get("lang"))
         self._threads = []
         self.analyzer = None
         self.video = None
@@ -1065,6 +1175,7 @@ class Main(QMainWindow):
         self.cuts = self.tid = self.target = self.reasons = None
         self.persons: list[R.Person] = []
         self.person_cards: list = []
+        self.main_persons = []     # 左栏直接显示的人（不含「其他」）
         self.segs: list[R.Segment] = []
         self.seg_cards: list[SegCard] = []
         self.offsets = []
@@ -1078,12 +1189,17 @@ class Main(QMainWindow):
         self.paint_val = None      # 拖动连选时要设成的值
         self.last_toggle = None    # Shift 连选的起点
         self._src_before = None
+        self._pos, self._paused = None, True   # 播放器报过来的位置和暂停状态（直接去问，它载入时会卡住界面）
+        self._load_src = None      # 正在载入时要跳到的原片时间
+        self._want = None          # 载入中用户又拖/点到的位置（播放器时间），载入完再跳过去
         self.removed = []          # 删掉的段（原片范围 [(开始秒, 结束秒)]），换视频才清空
         self.splits = []           # 分割位置（原片秒，改规则、删段后位置不跑）
         self.part_off = set()      # 不导出的段：用段开头那条分割线的原片秒记住（第 1 段记 None）
         self.split_undo = []       # 撤销用：见 _snap()，换人/换视频清空
         self.split_redo = []       # 恢复用：撤销掉的步骤，做了新操作就清空
         self.person_k = None       # 当前锁定的人物序号
+        self.person_edits = {}     # 换人时存下各人的勾选和分割，点回来还在：{人物序号: (...)}
+        self.dirty = False         # 有还没导出的勾选/分割，关窗口前要问一句
         self.group_heads = []      # 片段列表的分组标题（一组 = 进度条上的一段），按需创建、重复用
         self.folded = set()        # 收起的组：用段开头那条线的原片秒记（第 1 段记 None）
         self.hot_group = -1        # 进度条上鼠标停着的段号
@@ -1098,7 +1214,7 @@ class Main(QMainWindow):
         self.recompute_timer = QTimer(self)
         self.recompute_timer.setSingleShot(True)
         self.recompute_timer.timeout.connect(self.recompute)
-        self.lbl_strict.setText(f"断 {self.tolerance():.1f} 秒内不切")
+        self.lbl_strict.setText(L(f"转头 {self.tolerance():.1f} 秒内不剪断", f"keep turns under {self.tolerance():.1f}s"))
         self.show_page_drop()
 
     # ================================================================ 布局
@@ -1116,20 +1232,25 @@ class Main(QMainWindow):
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(14, 0, 14, 0)
         bl.setSpacing(10)
-        self.btn_open = button("＋ 导入", "primary", self.open_video)
-        self.btn_analyze = button("▶ 开始分析", None, self.start_analyze)
-        self.btn_clear = button("清除", "ghost", self.clear_work)
+        self.btn_open = button(L("＋ 导入", "＋ Import"), "primary", self.open_video)
+        self.btn_analyze = button(L("▶ 开始分析", "▶ Analyze"), None, self.start_analyze)
+        self.btn_clear = button(L("清除", "Clear"), "ghost", self.clear_work)
         self.chip_file = label("", "chip")
         self.chip_time = label("", "chip")
         for w in (self.btn_open, self.btn_analyze, self.btn_clear, self.chip_file, self.chip_time):
             bl.addWidget(w)
+        for w in (self.chip_file, self.chip_time):
+            w.setFixedHeight(30)
         bl.addStretch()
         if accel_name() != "CPU":
-            chip = label("<span style='color:#3DDC97; font-size:15px'>⚡</span> 显卡加速 已开启　"
-                         "<span style='color:#6fbf98; font-size:12px'>识别、导出都更快</span>", "gpu")
-            chip.setToolTip(f"识别：{accel_name()}　导出：NVENC 显卡编码")
+            chip = label(L("<span style='color:#3DDC97; font-size:15px'>⚡</span> 显卡加速", "<span style='color:#3DDC97; font-size:15px'>⚡</span> GPU on"), "gpu")
+            chip.setToolTip(L(f"识别：{accel_name()}　导出：NVENC 显卡编码", f"Analysis: {accel_name()}. Export: NVENC"))
         else:
-            chip = label("<span style='color:#F2A33A'>●</span> 没有可用的显卡加速，用 CPU 计算（会慢一些）", "chip")
+            chip = label(L("<span style='color:#F2A33A'>●</span> 没有可用的显卡加速，用 CPU 计算（会慢一些）", "<span style='color:#F2A33A'>●</span> No GPU available, using the CPU (slower)"), "chip")
+        chip.setFixedHeight(30)
+        self.btn_lang = button(L("English", "中文"), "ghost", self.switch_lang)
+        self.btn_lang.setToolTip(L("切换到英文界面", "Switch to Chinese"))
+        bl.addWidget(self.btn_lang)
         bl.addWidget(chip)
         outer.addWidget(bar)
 
@@ -1148,7 +1269,7 @@ class Main(QMainWindow):
         self.ed_out.setVisible(False)
         fl.addWidget(self.ed_out)
         # 保存到
-        self.box_save, sv = fbox("保存到")
+        self.box_save, sv = fbox(L("保存到", "Save to"))
         row = QHBoxLayout()
         row.setSpacing(10)
         row.addWidget(mdl(ICON_FOLDER, 18, "#3D8BFD"))
@@ -1158,8 +1279,8 @@ class Main(QMainWindow):
         self.lbl_out_dir = label("", "muted")
         self.lbl_out_dir.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         row.addWidget(self.lbl_out_dir, 1)
-        self.btn_out = button("更改…", None, self.choose_out)
-        self.btn_dir = button("打开文件夹", None, self.open_out_dir)
+        self.btn_out = button(L("更改…", "Change…"), None, self.choose_out)
+        self.btn_dir = button(L("打开文件夹", "Open"), None, self.open_out_dir)
         row.addWidget(self.btn_out)
         row.addWidget(self.btn_dir)
         sv.addLayout(row)
@@ -1170,22 +1291,22 @@ class Main(QMainWindow):
         self.box_split, spl = fbox()
         row = QHBoxLayout()
         row.setSpacing(14)
-        self.btn_split = button("✂ 分割", "cut", self.add_cut)
+        self.btn_split = button(L("✂ 分割", "✂ Split"), "cut", self.add_cut)
         self.btn_split.setFixedHeight(44)
         self.btn_split.setMinimumWidth(100)
-        self.btn_split.setToolTip("在播放位置分割（快捷键 C）")
+        self.btn_split.setToolTip(L("在播放位置分割（快捷键 C）", "Split at the current position (C)"))
         row.addWidget(self.btn_split)
         self.btn_undo = button("↶", "icon", self.undo_split)
         self.btn_undo.setFixedSize(44, 44)
-        self.btn_undo.setToolTip("撤销（Ctrl+Z）\n勾选片段、分割、删线、拖线、点段号都能撤")
+        self.btn_undo.setToolTip(L("撤销（Ctrl+Z）\n勾选片段、分割、删线、拖线、点段号都能撤", "Undo (Ctrl+Z)\nWorks for selections, splits and keep/skip changes"))
         row.addWidget(self.btn_undo)
         self.btn_redo = button("↷", "icon", self.redo_split)
         self.btn_redo.setFixedSize(44, 44)
-        self.btn_redo.setToolTip("恢复（Ctrl+Y 或 Ctrl+Shift+Z）\n把撤销的那一步做回来")
+        self.btn_redo.setToolTip(L("恢复（Ctrl+Y 或 Ctrl+Shift+Z）\n把撤销的那一步做回来", "Redo (Ctrl+Y or Ctrl+Shift+Z)\nBrings back the step you undid"))
         row.addWidget(self.btn_redo)
-        self.btn_clear_split = button("清空分割", None, self.clear_splits)
+        self.btn_clear_split = button(L("清空分割", "Clear"), None, self.clear_splits)
         self.btn_clear_split.setFixedHeight(44)
-        self.btn_clear_split.setToolTip("清空所有分割线（单条分割线可以在进度条上右键删掉）")
+        self.btn_clear_split.setToolTip(L("清空所有分割线（单条分割线可以在进度条上右键删掉）", "Remove all splits (right-click one on the progress bar to remove just that one)"))
         row.addWidget(self.btn_clear_split)
         self.mode_wrap = QFrame()
         self.mode_wrap.setObjectName("modewrap")
@@ -1194,7 +1315,7 @@ class Main(QMainWindow):
         ml.setContentsMargins(3, 3, 3, 3)
         ml.setSpacing(3)
         self.mode_group = QButtonGroup(self)
-        for k, (t, tip) in enumerate((("合并", "要的段接成一个视频"), ("分开", "每段单独一个视频"))):
+        for k, (t, tip) in enumerate(((L("合并", "Merge"), L("要的段接成一个视频", "Join the kept parts into one video")), (L("分开", "Separate"), L("每段单独一个视频", "One video per part")))):
             b = button(t, "mode")
             b.setCheckable(True)
             b.setToolTip(tip)
@@ -1211,7 +1332,7 @@ class Main(QMainWindow):
         spl.addLayout(row)
         fl.addWidget(self.box_split, 1)
         # 成片
-        self.box_sum, sm = fbox("成片")
+        self.box_sum, sm = fbox(L("成片", "Result"))
         self.box_sum.setFixedWidth(270)
         self.lbl_sum = label("<span style='font-size:22px; font-weight:bold'>00:00</span>")
         sm.addWidget(self.lbl_sum)
@@ -1231,6 +1352,8 @@ class Main(QMainWindow):
         self.lbl_exp_stage.setStyleSheet("font-size:14px;")
         self.lbl_exp_time = label("")
         self.lbl_exp_time.setStyleSheet("font-size:14px;")
+        for l in (self.lbl_exp_stage, self.lbl_exp_time):
+            l.setMinimumHeight(20)   # 不然英文 g、p 的下半截会被切掉
         row.addWidget(self.lbl_exp_stage)
         row.addStretch()
         row.addWidget(self.lbl_exp_time)
@@ -1245,7 +1368,7 @@ class Main(QMainWindow):
         ex.addWidget(self.lbl_exp_steps)
         self.box_exp.setVisible(False)
         fl.addWidget(self.box_exp, 1)
-        self.btn_cancel_export = button("取消（下次接着做）", None, self.cancel_export)
+        self.btn_cancel_export = button(L("取消（下次接着做）", "Cancel (resume later)"), None, self.cancel_export)
         self.btn_cancel_export.setFixedHeight(44)
         self.btn_cancel_export.setVisible(False)
         fl.addWidget(self.btn_cancel_export)
@@ -1258,7 +1381,7 @@ class Main(QMainWindow):
         gl = QVBoxLayout(self.btn_export)
         gl.setAlignment(Qt.AlignCenter)
         gl.setSpacing(2)
-        self.lbl_go1 = label("导出成片")
+        self.lbl_go1 = label(L("导出成片", "Export"))
         self.lbl_go2 = label("")
         for l in (self.lbl_go1, self.lbl_go2):
             l.setAlignment(Qt.AlignCenter)
@@ -1269,14 +1392,14 @@ class Main(QMainWindow):
         self.exp_timer.timeout.connect(self._exp_tick)
         outer.addWidget(foot)
 
-        self.player = LazyPlayer(self._make_player)
-
     def _make_player(self):
         import mpv
         p = mpv.MPV(wid=str(int(self.video_w.winId())), vo="gpu", hwdec="auto-safe", keep_open="yes",
                     idle="yes", osc="no", input_default_bindings=False, input_vo_keyboard=False,
                     hr_seek="yes", volume=int(self.settings.get("volume", 80)))
         p.pause = True
+        p.observe_property("time-pos", lambda _, v: setattr(self, "_pos", v))
+        p.observe_property("pause", lambda _, v: setattr(self, "_paused", bool(v)))
         return p
 
     @staticmethod
@@ -1324,12 +1447,12 @@ class Main(QMainWindow):
         hi.setPixmap(eye_pixmap(True, 34, "#9AA6B5"))
         hi.setAlignment(Qt.AlignCenter)
         hi.setStyleSheet("background:transparent; border:none;")
-        ht = label("画面已隐藏")
+        ht = label(L("画面已隐藏", "Picture hidden"))
         ht.setAlignment(Qt.AlignCenter)
         ht.setStyleSheet("background:transparent; border:none; color:#9AA6B5; font-size:13px;")
         hl.addWidget(hi)
         hl.addWidget(ht)
-        self.drop_ok = QLabel("✓ 已导入", self.thumb_box)
+        self.drop_ok = QLabel(L("✓ 已导入", "✓ Imported"), self.thumb_box)
         self.drop_ok.setStyleSheet("background:#3DDC97; color:#063; border:none; border-radius:9px; padding:1px 8px; font-size:12px; font-weight:bold;")
         self.drop_ok.move(8, 8)
         self.drop_dur = QLabel("", self.thumb_box)
@@ -1343,7 +1466,7 @@ class Main(QMainWindow):
         el.setSpacing(6)
         self.eye_icon = QLabel()
         self.eye_icon.setStyleSheet("background:transparent; border:none;")
-        self.eye_text = label("隐藏画面")
+        self.eye_text = label(L("隐藏画面", "Hide"))
         self.eye_text.setStyleSheet("background:transparent; border:none; font-size:12px; color:#dfe4ea;")
         el.addWidget(self.eye_icon)
         el.addWidget(self.eye_text)
@@ -1352,7 +1475,7 @@ class Main(QMainWindow):
         thumb_col = QVBoxLayout()
         thumb_col.setSpacing(8)
         thumb_col.addWidget(self.thumb_box)
-        self.thumb_cap = label("点右上角可隐藏画面", "muted")
+        self.thumb_cap = label(L("点右上角可隐藏画面", "Use the top-right button to hide the picture"), "muted")
         self.thumb_cap.setAlignment(Qt.AlignCenter)
         thumb_col.addWidget(self.thumb_cap)
         self.mascot = Mascot()
@@ -1361,7 +1484,7 @@ class Main(QMainWindow):
         mc.setContentsMargins(0, 0, 0, 0)
         mc.setSpacing(8)
         mc.addWidget(self.mascot)
-        cap = label("正在努力分析，可以先去做别的", "muted")
+        cap = label(L("正在努力分析，可以先去做别的", "Working on it. You can do something else meanwhile"), "muted")
         cap.setAlignment(Qt.AlignCenter)
         mc.addWidget(cap)
         ana_row = QHBoxLayout()
@@ -1371,7 +1494,7 @@ class Main(QMainWindow):
         ana_row.addWidget(self.mascot_w)
         ana_row.addStretch()
         dl.addLayout(ana_row)
-        self.drop_title = label("把视频拖到这里")
+        self.drop_title = label(L("把视频拖到这里", "Drop a video here"))
         self.drop_title.setAlignment(Qt.AlignCenter)
         self.drop_title.setStyleSheet("font-size:22px; font-weight:bold;")
         dl.addWidget(self.drop_title)
@@ -1379,7 +1502,7 @@ class Main(QMainWindow):
         self.drop_sub.setAlignment(Qt.AlignCenter)
         self.drop_sub.setStyleSheet("font-size:14px; color:#9AA6B5;")
         dl.addWidget(self.drop_sub)
-        self.drop_go = button("▶ 开始分析", "big", self.start_analyze)
+        self.drop_go = button(L("▶ 开始分析", "▶ Analyze"), "big", self.start_analyze)
         self.drop_go.setFixedWidth(240)
         dl.addLayout(self._center(self.drop_go))
         self.ana_w = QWidget()
@@ -1387,7 +1510,7 @@ class Main(QMainWindow):
         al.setContentsMargins(0, 6, 0, 0)
         al.setSpacing(10)
         al.setAlignment(Qt.AlignHCenter)
-        self.steps = StepRow(("准备识别引擎", "逐段看画面", "整理片段", "完成，开始挑选"))
+        self.steps = StepRow((L("准备识别引擎", "Load engine"), L("逐段看画面", "Scan video"), L("整理片段", "Build clips"), L("完成，开始挑选", "Done, start picking")))
         al.addWidget(self.steps, 0, Qt.AlignHCenter)
         self.drop_prog = QProgressBar()
         self.drop_prog.setObjectName("bigprog")
@@ -1419,13 +1542,13 @@ class Main(QMainWindow):
         sr.addStretch()
         al.addLayout(sr)
         dl.addWidget(self.ana_w)
-        self.drop_cancel = button("取消分析", None, self.cancel_analyze)
+        self.drop_cancel = button(L("取消分析", "Cancel analysis"), None, self.cancel_analyze)
         dl.addLayout(self._center(self.drop_cancel))
         steps = QHBoxLayout()
         steps.setSpacing(14)
         steps.addStretch()
-        for t, d in (("1 导入", "拖入或点选"), ("2 分析", "点开始，显卡计算"),
-                     ("3 挑选", "选人、调参数、勾片段"), ("4 导出", "显卡编码，原画质")):
+        for t, d in ((L("1 导入", "1 Import"), L("拖入或点选", "Drop or browse")), (L("2 分析", "2 Analyze"), L("点开始，显卡计算", "Runs on your GPU")),
+                     (L("3 挑选", "3 Pick"), L("选人、调参数、勾片段", "Person, rules, clips")), (L("4 导出", "4 Export"), L("显卡编码，原画质", "Original quality"))):
             f = QFrame()
             f.setObjectName("step")
             f.setFixedWidth(200)
@@ -1450,7 +1573,7 @@ class Main(QMainWindow):
 
         # ---------- 左：人物 + 规则
         left, ll = panel()
-        ll.addWidget(label("<b style='font-size:14px'>目标人物</b>  <span style='color:#9AA6B5;font-size:12px'>点头像切换</span>"))
+        ll.addWidget(label(L("<b style='font-size:14px'>目标人物</b>  <span style='color:#9AA6B5;font-size:12px'>点头像切换</span>", "<b style='font-size:14px'>Person</b>  <span style='color:#9AA6B5;font-size:12px'>click a face to switch</span>")))
         self.people_grid = QGridLayout()
         self.people_grid.setSpacing(8)
         self.people_grid.setAlignment(Qt.AlignLeft | Qt.AlignTop)
@@ -1468,70 +1591,74 @@ class Main(QMainWindow):
         self.others_w.setVisible(False)
         ll.addWidget(self.others_w)
         ll.addWidget(sep())
-        ll.addWidget(label("正脸标准", "h"))
-        self.preset_group, w = self._seg_buttons(("宽松", "标准", "严格"))
+        ll.addWidget(label(L("正脸标准", "Frontal rule"), "h"))
+        self.preset_group, w = self._seg_buttons((L("宽松", "Loose"), L("标准", "Standard"), L("严格", "Strict")))
         ll.addWidget(w)
-        # 拖人头定角度；下面是视频里这个角度的真实画面 + 数字（可直接输入）
+        # 拖人头定角度；旁边是视频里这个角度的真实画面，下面是数字（可直接输入）。窗口矮时收成一行
+        self.btn_head = button("", "fold", self.toggle_head)
+        ll.addWidget(self.btn_head)
+        self.head_w = QWidget()
+        self.head_w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)   # 左栏有空余时别把人头这块撑开
+        hl = QVBoxLayout(self.head_w); hl.setContentsMargins(0, 0, 0, 0); hl.setSpacing(8)
+        ll.addWidget(self.head_w)
+        self.head_user = None       # 手动展开/收起过就听用户的，不再按窗口高矮自动变
         self.sp_yaw = QSpinBox(); self.sp_yaw.setRange(10, 80); self.sp_yaw.setSuffix("°"); self.sp_yaw.setPrefix("≤ ")
         self.sp_pitch = QSpinBox(); self.sp_pitch.setRange(10, 80); self.sp_pitch.setSuffix("°"); self.sp_pitch.setPrefix("≤ ")
         self.sp_yaw.setValue(int(self.settings.get("yaw", 45))); self.sp_pitch.setValue(int(self.settings.get("pitch", 30)))
         self.head = HeadPose(self.sp_yaw.value(), self.sp_pitch.value())
-        ll.addWidget(self.head)
-        tip = label("按住人头拖，转到<b style='color:#EEF1F5'>还能接受的最侧/最低</b>，松手就定", "muted", wrap=True)
-        tip.setAlignment(Qt.AlignCenter)
-        ll.addWidget(tip)
+        hl.addWidget(label(L("拖动人头，转到<b style='color:#EEF1F5'>能接受的最大角度</b>", "Drag to the <b style='color:#EEF1F5'>widest angle allowed</b>"), "muted"))
         row = QHBoxLayout(); row.setSpacing(10)
+        row.addWidget(self.head, 1)
         self.head_photo = QLabel()
         self.head_photo.setFixedSize(96, 96)
         self.head_photo.setAlignment(Qt.AlignCenter)
         self.head_photo.setWordWrap(True)
         self.head_photo.setStyleSheet("background:#14171c; border:1px solid #2E3642; border-radius:8px; color:#565E6A; font-size:11px;")
-        row.addWidget(self.head_photo)
-        col = QVBoxLayout(); col.setSpacing(4)
-        for text, w in (("侧脸", self.sp_yaw), ("低头 / 抬头", self.sp_pitch)):
-            w.setFixedWidth(76); w.setAlignment(Qt.AlignRight)
-            r2 = QHBoxLayout(); r2.addWidget(label(text)); r2.addStretch(); r2.addWidget(w); col.addLayout(r2)
         self.head_cap = label("", "muted", wrap=True)
-        col.addWidget(self.head_cap)
-        col.addStretch()
+        self.head_cap.setFixedWidth(96)
+        self.head_cap.setAlignment(Qt.AlignCenter)
+        col = QVBoxLayout(); col.setSpacing(6)
+        col.addStretch(); col.addWidget(self.head_photo); col.addWidget(self.head_cap); col.addStretch()
         row.addLayout(col)
-        ll.addLayout(row)
+        hl.addLayout(row)
+        for text, w in ((L("侧脸", "Side turn"), self.sp_yaw), (L("低头 / 抬头", "Up / down tilt"), self.sp_pitch)):
+            w.setFixedWidth(76); w.setAlignment(Qt.AlignRight)
+            r2 = QHBoxLayout(); r2.addWidget(label(text)); r2.addStretch(); r2.addWidget(w); hl.addLayout(r2)
         self.head_faces = None      # 目标人物的 (脸下标, 左右, 上下, 脸高)
         self.head_pix = {}          # 角度档 → 截图（None = 视频里没有这个角度）
         self.head_want = None
         self.head_timer = QTimer(self); self.head_timer.setSingleShot(True); self.head_timer.timeout.connect(self.update_head_photo)
         self.update_head_photo()
-        row = QHBoxLayout(); row.addWidget(label("连贯")); row.addStretch()
+        row = QHBoxLayout(); row.addWidget(label(L("连贯", "Flow"))); row.addStretch()
         self.lbl_strict = label("", "muted"); row.addWidget(self.lbl_strict); ll.addLayout(row)
         self.sl_strict = QSlider(Qt.Horizontal); self.sl_strict.setRange(0, 100); self.sl_strict.setPageStep(10)
         self.sl_strict.setValue(int(self.settings.get("keep", 40))); self.sl_strict.setFocusPolicy(Qt.NoFocus)
         ll.addWidget(self.sl_strict)
-        row = QHBoxLayout(); row.addWidget(label("只要正脸", "muted")); row.addStretch(); row.addWidget(label("故事完整", "muted")); ll.addLayout(row)
-        ll.addWidget(label("远景"))
-        self.far_group, w = self._seg_buttons(("都要", "去掉远景", "只要近景"))
+        row = QHBoxLayout(); row.addWidget(label(L("剪得更碎", "More cuts"), "muted")); row.addStretch(); row.addWidget(label(L("更连贯", "Smoother"), "muted")); ll.addLayout(row)
+        ll.addWidget(label(L("远景", "Distant shots")))
+        self.far_group, w = self._seg_buttons((L("都要", "Keep all"), L("去掉远景", "No distant"), L("只要近景", "Close only")))
         self.far_group.button(list(R.FAR).index(self.settings.get("far", "all"))).setChecked(True)
         ll.addWidget(w)
         # 细调（默认收起）
-        self.btn_adv = button("", "ghost", self.toggle_adv)
-        self.btn_adv.setStyleSheet("color:#9AA6B5; border:1px dashed #2E3642; padding:5px 10px; text-align:left; font-size:12px;")
+        self.btn_adv = button("", "fold", self.toggle_adv)
         ll.addWidget(self.btn_adv)
         self.adv_w = QWidget()
         al = QVBoxLayout(self.adv_w); al.setContentsMargins(0, 0, 0, 0); al.setSpacing(8)
         self.sp_min = QDoubleSpinBox(); self.sp_min.setRange(0.4, 30); self.sp_min.setSingleStep(0.5)
-        self.sp_min.setValue(float(self.settings.get("min_len", 1.5))); self.sp_min.setSuffix(" 秒")
-        for text, w in (("最短片段", self.sp_min),):
+        self.sp_min.setValue(float(self.settings.get("min_len", 1.5))); self.sp_min.setSuffix(L(" 秒", " s"))
+        for text, w in ((L("最短片段", "Shortest clip"), self.sp_min),):
             w.setFixedWidth(84); w.setAlignment(Qt.AlignRight)
             row = QHBoxLayout(); row.addWidget(label(text)); row.addStretch(); row.addWidget(w); al.addLayout(row)
         self.adv_w.setVisible(False)
         ll.addWidget(self.adv_w)
         self._sync_preset()
         ll.addWidget(sep())
-        ll.addWidget(label("成片时长", "h"))
-        self.len_group, w = self._seg_buttons(("全部", "1分", "3分", "5分", "10分", "自定"))
+        ll.addWidget(label(L("成片时长", "Result length"), "h"))
+        self.len_group, w = self._seg_buttons((L("全部", "All"), L("1分", "1m"), L("3分", "3m"), L("5分", "5m"), L("10分", "10m"), L("自定", "Set")))
         self.len_group.button(int(self.settings.get("len_mode", 0))).setChecked(True)
         ll.addWidget(w)
         self.sp_len = QDoubleSpinBox(); self.sp_len.setRange(0.5, 600); self.sp_len.setValue(float(self.settings.get("len_custom", 2)))
-        self.sp_len.setSuffix(" 分钟"); self.sp_len.setSingleStep(0.5)
+        self.sp_len.setSuffix(L(" 分钟", " min")); self.sp_len.setSingleStep(0.5)
         self.sp_len.setVisible(self.len_group.checkedId() == 5)
         ll.addWidget(self.sp_len)
         ll.addStretch()
@@ -1542,18 +1669,22 @@ class Main(QMainWindow):
         self.head.poseChanged.connect(lambda a, b: self.head_timer.isActive() or self.head_timer.start(100))  # 转动中每 0.1 秒换一次照片
         for w in (self.sp_min, self.sp_len):
             w.valueChanged.connect(self.schedule_recompute)
+        for w in (self.sp_yaw, self.sp_pitch, self.sp_min, self.sp_len):
+            w.setFocusPolicy(Qt.ClickFocus)   # 只有点进去才占用键盘：切回窗口、滚轮滑过都不抢快捷键
         self.sl_strict.valueChanged.connect(self.schedule_recompute)
         self.preset_group.idClicked.connect(self.on_preset)
         self.far_group.idClicked.connect(self.schedule_recompute)
         self.len_group.idClicked.connect(self.on_len_mode)
-        # 窗口矮时左栏放不下（人头占了地方），可以上下滚；窗口够高时不出现滚动条
+        # 窗口矮时人头自动收起（见 _fit_left）；展开后放不下还可以上下滚
         self.left_scroll = QScrollArea()
         self.left_scroll.setWidget(left)
         self.left_scroll.setWidgetResizable(True)
-        self.left_scroll.setFixedWidth(290)
+        self.left_scroll.setFixedWidth(300)
         self.left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.left_scroll.setFrameShape(QFrame.NoFrame)
-        self.left_scroll.viewport().setStyleSheet("background:transparent;")
+        self.left_scroll.viewport().setObjectName("leftview")   # 只管底板和数字框，别把里面按钮的选中色也盖掉
+        self.left_scroll.viewport().setStyleSheet("QWidget#leftview, QSpinBox, QDoubleSpinBox { background: transparent; }")
+        self.left_lay = ll
         main.addWidget(self.left_scroll)
 
         # ---------- 中：播放器 + 时间轴
@@ -1561,10 +1692,11 @@ class Main(QMainWindow):
         row = QHBoxLayout()
         tabwrap = QFrame(); tabwrap.setObjectName("tabwrap")
         tl = QHBoxLayout(tabwrap); tl.setContentsMargins(3, 3, 3, 3); tl.setSpacing(3)
-        self.tab_prev = button("成片预览", "tab", lambda: self.set_mode("preview"))
-        self.tab_check = button("原片检查", "tab", lambda: self.set_mode("check"))
+        self.tab_prev = button(L("成片预览", "Preview"), "tab", lambda: self.set_mode("preview"))
+        self.tab_check = button(L("原片检查", "Original"), "tab", lambda: self.set_mode("check"))
         for b in (self.tab_prev, self.tab_check):
             b.setCheckable(True)
+            b.setMinimumWidth(L(0, 92))   # 英文选中后加粗会变宽，先留够
             tl.addWidget(b)
         self.tab_prev.setChecked(True)
         row.addWidget(tabwrap)
@@ -1576,12 +1708,14 @@ class Main(QMainWindow):
         self.lbl_where = label("", "muted")
         row.addWidget(self.lbl_where)
         cl.addLayout(row)
-        self.video_w = QWidget()
-        self.video_w.setAttribute(Qt.WA_DontCreateNativeAncestors)
-        self.video_w.setAttribute(Qt.WA_NativeWindow)
-        self.video_w.setStyleSheet("background:#000;")
-        self.video_w.setMinimumHeight(300)
+        if self.video_w is None:   # 换语言重搭界面时接着用同一个画面和播放器：关播放器可能要卡几十秒
+            self.video_w = QWidget()
+            self.video_w.setAttribute(Qt.WA_DontCreateNativeAncestors)
+            self.video_w.setAttribute(Qt.WA_NativeWindow)
+            self.video_w.setStyleSheet("background:#000;")
+            self.video_w.setMinimumHeight(300)
         cl.addWidget(self.video_w, 1)
+        cl.addWidget(self._build_empty(), 1)
         ctl = QHBoxLayout()
         ctl.setSpacing(12)
         self.btn_play = button(ICON_PLAY, None, self.toggle_play)
@@ -1590,7 +1724,7 @@ class Main(QMainWindow):
         self.slider = CutBar()
         self.slider.cuts_changed.connect(self.on_bar_cuts)
         self.slider.part_clicked.connect(self.on_part_clicked)
-        self.slider.cut_dragging.connect(lambda c: self.player.seek(c, "absolute+keyframes"))
+        self.slider.cut_dragging.connect(lambda c: self._seek(c, "absolute+keyframes"))
         self.slider.badge_tip = self.badge_tip
         self.slider.badge_hover.connect(self.on_badge_hover)
         self.slider.sliderPressed.connect(lambda: setattr(self, "dragging", True))
@@ -1601,7 +1735,7 @@ class Main(QMainWindow):
         self.btn_mute = button(ICON_VOL, None, self.toggle_mute)
         self.btn_mute.setStyleSheet("font-family:'Segoe MDL2 Assets'; font-size:15px; padding:0;")
         self.btn_mute.setFixedSize(44, 38)
-        self.btn_mute.setToolTip("静音（M）")
+        self.btn_mute.setToolTip(L("静音（M）", "Mute (M)"))
         self.sl_vol = QSlider(Qt.Horizontal)
         self.sl_vol.setRange(0, 100)
         self.sl_vol.setValue(int(self.settings.get("volume", 80)))
@@ -1612,7 +1746,7 @@ class Main(QMainWindow):
         self.sl_vol.valueChanged.connect(self.on_volume)
         if self.sl_vol.value() == 0:   # 上次把音量拉到 0：一打开就显示静音图标，免得以为没声音是坏了
             self.btn_mute.setText(ICON_MUTE)
-            self.btn_mute.setToolTip("打开声音（M）")
+            self.btn_mute.setToolTip(L("打开声音（M）", "Unmute (M)"))
         ctl.addWidget(self.btn_play)
         ctl.addWidget(self.slider, 1)
         ctl.addWidget(self.lbl_time)
@@ -1621,13 +1755,20 @@ class Main(QMainWindow):
         cl.addLayout(ctl)
         row = QHBoxLayout()
         row.setContentsMargins(0, 6, 0, 0)
-        keys = label("<b style='font-size:13px'>原片时间轴</b>　<span style='color:#9AA6B5; font-size:12px'>点哪跳哪　·　"
-                     "空格 播放　← → 5秒　Shift+← → 逐帧　C 分割　Ctrl+Z 撤销　Tab 预览/检查　M 静音</span>")
-        keys.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)   # 窗口窄时让出位置给图例
-        keys.setToolTip("空格 播放/暂停　← → 前后 5 秒　Shift+← → 前后一帧　C 分割　Ctrl+Z 撤销　Ctrl+Y 恢复　Tab 切换成片预览/原片检查　M 静音")
-        row.addWidget(keys, 1)
-        for t in (f"<span style='color:{C_KEEP}'>■</span> 成片", f"<span style='color:{C_KEEP}'>□</span> 未选",
-                  f"<span style='color:{C_BAD}'>▬</span> 侧脸/低头", f"<span style='color:{C_ABSENT}'>▬</span> 不在/远景"):
+        row.setSpacing(6)
+        row.addWidget(label(L("<b style='font-size:13px'>原片时间轴</b>", "<b style='font-size:13px'>Timeline</b>")))
+        row.addSpacing(14)
+        for k, t in ((L("空格", "Space"), L("播放", "Play")), ("C", L("分割", "Split")), ("Ctrl+Z", L("撤销", "Undo"))):   # 只留最常用的，其余点开看
+            row.addWidget(label(k, "key"))
+            row.addWidget(label(t, "muted"))
+            row.addSpacing(6)
+        self.keys_pop = KeysPop(self)
+        self.btn_keys = button(L("全部快捷键", "Shortcuts"), "ghost", lambda: self.keys_pop.toggle(self.btn_keys))
+        self.btn_keys.setStyleSheet("padding:3px 10px; font-size:12px; color:#a9c6f5;")
+        row.addWidget(self.btn_keys)
+        row.addStretch()
+        for t in (L(f"<span style='color:{C_KEEP}'>■</span> 成片", f"<span style='color:{C_KEEP}'>■</span> In result"), L(f"<span style='color:{C_KEEP}'>□</span> 未选", f"<span style='color:{C_KEEP}'>□</span> Off"),
+                  L(f"<span style='color:{C_BAD}'>▬</span> 侧脸/低头", f"<span style='color:{C_BAD}'>▬</span> Turned"), L(f"<span style='color:{C_ABSENT}'>▬</span> 不在/远景", f"<span style='color:{C_ABSENT}'>▬</span> Away")):
             row.addWidget(label(t, "muted"))
         cl.addLayout(row)
         self.timeline = Timeline()
@@ -1641,22 +1782,22 @@ class Main(QMainWindow):
         right.setFixedWidth(370)
         row = QHBoxLayout()
         row.setSpacing(6)
-        self.lbl_seg_head = label("<b style='font-size:14px'>片段</b>")
+        self.lbl_seg_head = label(L("<b style='font-size:14px'>片段</b>", "<b style='font-size:14px'>Clips</b>"))
         row.addWidget(self.lbl_seg_head, 1)
-        self.btn_fold_all = button("全部收起", None, self.fold_all)
+        self.btn_fold_all = button(L("全部收起", "Collapse all"), None, self.fold_all)
         self.btn_fold_all.setStyleSheet("padding:5px 10px; font-size:12px;")
         self.btn_fold_all.setVisible(False)
         row.addWidget(self.btn_fold_all)
         rl.addLayout(row)
         row = QHBoxLayout()
         row.setSpacing(6)
-        for t, v in (("全选", True), ("全不选", False), ("反选", None)):
+        for t, v in ((L("全选", "All"), True), (L("全不选", "None"), False), (L("反选", "Invert"), None)):
             b = button(t, None, lambda _=False, v=v: self.set_all(v))
             b.setStyleSheet("padding:5px 10px; font-size:12px;")
             row.addWidget(b)
         row.addStretch()
         rl.addLayout(row)
-        tip = label("点方块 勾选/取消　·　<b>按住上下拖</b> 连选　·　<b>Shift+点</b> 选一串", wrap=True)
+        tip = label(L("点方块 勾选/取消　·　<b>按住上下拖</b> 连选　·　<b>Shift+点</b> 选一串", "Click a box to select · <b>drag</b> or <b>Shift+click</b> for more"), wrap=True)
         tip.setStyleSheet("background:#142033; border:1px solid #24406a; border-radius:6px; padding:6px 10px; font-size:12px; color:#a9c6f5;")
         rl.addWidget(tip)
         self.seg_scroll = QScrollArea()
@@ -1673,26 +1814,129 @@ class Main(QMainWindow):
         self.seg_scroll.setWidget(self.seg_box)
         rl.addWidget(self.seg_scroll, 1)
         main.addWidget(right)
+        self.right_panel = right
         return page
+
+    def _build_empty(self):
+        """画面位置的提示：没有片段可看时，说清原因并给出下一步。"""
+        self.empty_w = QWidget()
+        self.empty_w.setObjectName("empty")
+        ev = QVBoxLayout(self.empty_w)
+        ev.setSpacing(14)
+        ev.addStretch()
+        self.empty_title = label("")
+        self.empty_title.setStyleSheet("font-size:22px; font-weight:bold;")
+        self.empty_sub = label("", "muted")
+        self.empty_sub.setStyleSheet("font-size:14px;")
+        for l in (self.empty_title, self.empty_sub):
+            l.setAlignment(Qt.AlignCenter)
+            ev.addWidget(l)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addStretch()
+        self.empty_do = None        # 蓝色按钮点了做什么
+        self.empty_b1 = button("", "big", lambda: self.empty_do and self.empty_do())
+        self.empty_b2 = button(L("换个人物", "Try another person"), None, self.next_person)
+        self.empty_b2.setStyleSheet("font-size:15px; padding:10px 24px;")
+        row.addWidget(self.empty_b1)
+        row.addWidget(self.empty_b2)
+        row.addStretch()
+        ev.addLayout(row)
+        ev.addStretch()
+        self.empty_w.setVisible(False)
+        return self.empty_w
+
+    def _show_empty(self, title="", sub="", do=None, text="", other=False):
+        """title 为空 = 收起提示，露出画面。"""
+        self.empty_title.setText(title)
+        self.empty_sub.setText(sub)
+        self.empty_do = do
+        self.empty_b1.setText(text)
+        self.empty_b1.setVisible(do is not None)
+        self.empty_b2.setVisible(other)
+        self.video_w.setVisible(not title)
+        self.empty_w.setVisible(bool(title))
+
+    def _show_no_segs(self):
+        """一个片段都没挑出来：先试标准，再试宽松，哪个能挑出片段就给哪个按钮。"""
+        if self.target is None:
+            self._show_empty(L("没有找到清楚的人脸", "No clear faces found"), L("这个视频里的人脸太小、太模糊，或者没有人", "Faces in this video are too small or blurry, or there are none"), self.open_video, L("导入别的视频", "Import another video"))
+            return
+        ru = self.rules()
+        far = L(f" · {self.far_group.checkedButton().text()}", f" · {self.far_group.checkedButton().text().lower()}") if ru.min_face else ""
+        sub = L(f"现在的要求：侧脸 ≤ {ru.yaw}° · 低头 ≤ {ru.pitch}°{far} · 最短 {ru.min_len:g} 秒", f"Current rules: side ≤ {ru.yaw}° · tilt ≤ {ru.pitch}°{far} · at least {ru.min_len:g}s")
+        do, text = None, ""
+        for k, t in ((1, L("恢复标准要求", "Use standard rules")), (0, L("改用宽松要求", "Use loose rules"))):
+            yaw, pitch = list(R.PRESETS.values())[k]
+            if R.segments(self.d, self.target, replace(ru, yaw=yaw, pitch=pitch, tolerance=1.7, min_len=1.5, min_face=0.0), self.cuts):
+                do, text = (lambda k=k: self.reset_rules(k)), t
+                break
+        else:
+            sub += L("\n放宽要求也挑不出来，这个人的正脸镜头太少", "\nEven loose rules find nothing. This person has too few frontal shots")
+        self._show_empty(L("没有符合要求的片段", "No clips match"), sub, do, text, other=len(self.main_persons) > 1)
+
+    def reset_rules(self, k):
+        self.sl_strict.setValue(40)
+        self.sp_min.setValue(1.5)
+        self.far_group.button(0).setChecked(True)
+        self.on_preset(k)
+
+    def next_person(self):
+        ks = self.main_persons
+        self.select_person(ks[(ks.index(self.person_k) + 1) % len(ks)] if self.person_k in ks else ks[0])
+
+    # ---------- 左栏：人头展开/收起
+    def toggle_head(self):
+        self.head_user = self.head_w.isHidden()
+        self._fit_left()
+
+    def _fit_left(self):
+        """左栏放得下就展开人头，放不下就收成一行、间距收紧一点。"""
+        def height(show):
+            self.head_w.setVisible(show)
+            self.left_lay.setSpacing(10 if show else 8)
+            self.left_lay.setContentsMargins(14, 14 if show else 12, 14, 14 if show else 8)
+            self.left_lay.activate()
+            return self.left_lay.sizeHint().height()
+        if self.head_user is not None:
+            height(self.head_user)
+        elif height(True) > self.left_scroll.viewport().height():
+            height(False)
+        self._sync_head_text()
+
+    def _sync_head_text(self):
+        self.btn_head.setText(L(f"拖人头细调角度　侧 {self.sp_yaw.value()}° · 低 {self.sp_pitch.value()}°　{'▾' if self.head_w.isHidden() else '▴'}", f"Fine-tune angle: side {self.sp_yaw.value()}° · tilt {self.sp_pitch.value()}° {'▾' if self.head_w.isHidden() else '▴'}"))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        QTimer.singleShot(0, self._fit_window)   # 等布局排好再量
+
+    def _fit_window(self):
+        if self.pages.currentIndex() == 1:
+            self._fit_left()
+        full = self.lbl_out_dir.toolTip()
+        w = self.lbl_out_dir.width()
+        d = str(Path(full).parent).rstrip(os.sep) + os.sep if full else ""
+        self.lbl_out_dir.setText(self.lbl_out_dir.fontMetrics().elidedText(d, Qt.ElideMiddle, w) if w >= 60 else "")   # 太窄就不显示半截路径
 
     # ================================================================ 页面状态
     def show_page_drop(self):
         has = self.video is not None
         busy = self.analyze_worker is not None
         self.pages.setCurrentIndex(0)
-        self.drop_title.setText(Path(self.video).name if has else "把视频拖到这里")
+        self.drop_title.setText(Path(self.video).name if has else L("把视频拖到这里", "Drop a video here"))
         if has and self.info:
-            done = cache_path(self.video).exists()
-            self.drop_sub.setText(f"{min(self.info.width, self.info.height)}p · {self.info.fps:.0f}fps" + ("　·　已分析过" if done else ""))
+            done = self.has_cache()
+            self.drop_sub.setText(f"{min(self.info.width, self.info.height)}p · {self.info.fps:.0f}fps" + (L("　·　已分析过", " · already analyzed") if done else ""))
             self.drop_dur.setText(fmt(self.info.duration))
             self.drop_dur.adjustSize()
             self.drop_dur.move(400 - self.drop_dur.width() - 8, 225 - self.drop_dur.height() - 8)
         else:
-            self.drop_sub.setText("或点「＋ 导入」")
+            self.drop_sub.setText(L("或点「＋ 导入」", "or click Import"))
         self.drop_icon.setVisible(not has)
         self.thumb_box.setVisible(has)
         self.thumb_cap.setVisible(has)
-        self.thumb_cap.setText("点右上角可显示画面" if self.settings.get("hide_thumb") else "点右上角可隐藏画面")
+        self.thumb_cap.setText(L("点右上角可显示画面", "Use the top-right button to show the picture") if self.settings.get("hide_thumb") else L("点右上角可隐藏画面", "Use the top-right button to hide the picture"))
         self.mascot_w.setVisible(busy)
         self.ana_w.setVisible(busy)
         self.drop_title.setVisible(not busy)
@@ -1701,9 +1945,10 @@ class Main(QMainWindow):
         self.drop_cancel.setVisible(busy)
         self.steps_w.setVisible(not has)
         self.btn_analyze.setEnabled(has and not busy)
-        self.btn_analyze.setText("▶ 开始分析")
+        self.btn_analyze.setText(L("▶ 开始分析", "▶ Analyze"))
         self.btn_clear.setEnabled(has and not busy)
         self.btn_open.setEnabled(not busy)
+        self.btn_lang.setEnabled(not busy)
         self.btn_open.setObjectName("" if has else "primary")
         repolish(self.btn_open)
         self.chip_file.setVisible(has)
@@ -1715,9 +1960,49 @@ class Main(QMainWindow):
     def show_page_work(self):
         self.pages.setCurrentIndex(1)
         self.btn_analyze.setEnabled(True)
-        self.btn_analyze.setText("↻ 重新分析")
+        self.btn_analyze.setText(L("↻ 重新分析", "↻ Analyze again"))
         self.btn_clear.setEnabled(True)
         self.btn_open.setEnabled(True)
+        self.btn_lang.setEnabled(True)
+        QTimer.singleShot(0, self._fit_window)
+
+    def switch_lang(self):
+        """换语言：界面按新语言重新搭一遍，选的人、勾选、分割、播放位置都接着用。"""
+        if self.analyze_worker is not None or self.export_worker is not None:
+            return
+        self.recompute_timer.stop()
+        self.settings["lang"] = L("en", "zh")
+        self._save_rules()
+        apply_lang(self.settings["lang"])
+        src_t, mode, each, out = self.current_source_time(), self.mode, self.split_each(), self.ed_out.text()
+        for w in self.thumb_workers.values():
+            w.cancel = True
+        self.keys_pop.deleteLater()
+        self.person_cards, self.seg_cards, self.group_heads = [], [], []
+        self._build()
+        self.lbl_strict.setText(L(f"转头 {self.tolerance():.1f} 秒内不剪断", f"keep turns under {self.tolerance():.1f}s"))
+        self.setWindowTitle(L("正脸剪辑", "Frontal Face Cut") + (f" — {Path(self.video).name}" if self.video else ""))
+        if self.video:
+            self._show_chip_file()
+            self.ed_out.setText(out)
+            self.run_thumbs("c", [(("c", 0), self.info.duration * 0.15, None, 398, 223)])
+        self.mode_group.button(int(each)).setChecked(True)
+        if self.player._p is not None:
+            self._show_vol_icon()
+        if self.d is None:
+            self.show_page_drop()
+            return
+        self.show_page_work()
+        self._show_chip_time()
+        self._pos, self._load_src, self._want, self.mode = None, src_t, None, "preview"
+        self._fill_people()
+        if not self.persons:
+            self._show_no_segs()
+            self.update_summary()
+            return
+        self.select_person(self.person_k or 0)
+        if mode == "check":
+            self.set_mode("check", at=src_t)
 
     # ================================================================ 拖放 / 导入 / 清除
     def dragEnterEvent(self, e):
@@ -1747,8 +2032,8 @@ class Main(QMainWindow):
 
     def open_video(self):
         start = str(Path(self.video).parent) if self.video else ""
-        path, _ = QFileDialog.getOpenFileName(self, "选择视频", start,
-                                              "视频 (*.mp4 *.mov *.mkv *.avi *.m4v *.ts *.flv *.webm *.wmv *.mts *.m2ts);;所有文件 (*)")
+        path, _ = QFileDialog.getOpenFileName(self, L("选择视频", "Choose a video"), start,
+                                              L("视频", "Videos") + " (*.mp4 *.mov *.mkv *.avi *.m4v *.ts *.flv *.webm *.wmv *.mts *.m2ts);;" + L("所有文件", "All files") + " (*)")
         if path:
             self.load(path)
 
@@ -1758,23 +2043,29 @@ class Main(QMainWindow):
         if self.video and os.path.abspath(path) == os.path.abspath(self.video):
             return
         if self.d is not None:
-            r = QMessageBox.question(self, "替换当前工作",
-                                     f"导入「{Path(path).name}」会替换当前的工作（选人、勾选的片段）。\n"
-                                     "当前视频的分析结果会保留，以后再打开不用重新分析。\n\n继续吗？",
+            r = QMessageBox.question(self, L("替换当前工作", "Replace current work"),
+                                     L(f"导入「{Path(path).name}」会替换当前的工作（选人、勾选的片段）。\n{self.cache_note()}\n\n继续吗？",
+                                       f"Importing “{Path(path).name}” replaces your current work (person and selected clips).\n{self.cache_note()}\n\nContinue?"),
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
             if r != QMessageBox.Yes:
                 return
         try:
             info = probe(path)
             if not info.width:
-                raise RuntimeError("没有画面")
+                raise RuntimeError(L("没有画面", "no video stream"))
         except Exception as e:
-            QMessageBox.warning(self, "打不开", f"读不了这个视频：{e}")
+            if not os.path.exists(path):
+                why = L("文件不见了，可能被移走、改名或删掉了。", "The file is gone. It may have been moved, renamed or deleted.")
+            elif isinstance(e, FileNotFoundError):
+                why = L("软件少了读视频用的组件（ffprobe），请重新安装软件。", "ffprobe is missing. Install FFmpeg and add it to PATH.")
+            else:
+                why = L("文件可能损坏、没下载完，或者不是视频。\n先用播放器试试能不能播放，不能播放就换一个文件。", "It may be damaged, incomplete, or not a video.\nCheck whether it plays in a video player. If not, try another file.")
+            QMessageBox.warning(self, L("打不开", "Can't open"), L(f"读不了这个视频：\n{Path(path).name}\n\n{why}", f"This video can't be read:\n{Path(path).name}\n\n{why}"))
             return
         self.reset_work()
         self.video, self.info = path, info
-        self.setWindowTitle(f"正脸剪辑 — {Path(path).name}")
-        self.chip_file.setText(f"<span style='color:#EEF1F5'>{Path(path).name}</span> · {info.width}×{info.height} · {info.fps:.0f}fps · {fmt(info.duration)}")
+        self.setWindowTitle(L(f"正脸剪辑 — {Path(path).name}", f"Frontal Face Cut — {Path(path).name}"))
+        self._show_chip_file()
         src = Path(path)
         self.out_custom = False
         self.ed_out.setText(self.default_out())
@@ -1789,6 +2080,10 @@ class Main(QMainWindow):
                 self.analyzer.close()  # 分析过的视频直接读结果，用不到识别进程：关掉释放显存
             QTimer.singleShot(0, self.start_analyze)  # 分析过的直接读结果进入挑选，不用再点一次
 
+    def _show_chip_file(self):
+        i = self.info
+        self.chip_file.setText(f"<span style='color:#EEF1F5'>{Path(self.video).name}</span> · {i.width}×{i.height} · {i.fps:.0f}fps · {fmt(i.duration)}")
+
     def prewarm(self, portrait=False):
         """后台加载识别进程和模型（约 5 秒），不卡界面。开软件时先按横屏加载，导入竖屏视频会自动换。"""
         if self.analyze_worker is not None:
@@ -1800,6 +2095,7 @@ class Main(QMainWindow):
     def reset_work(self):
         for w in self.thumb_workers.values():
             w.cancel = True
+        self._pos = self._load_src = self._want = None
         self.player.command("stop")
         self.clear_overlay()
         self.d = None
@@ -1807,6 +2103,7 @@ class Main(QMainWindow):
         self.persons, self.segs, self.offsets = [], [], []
         self.removed, self.splits, self.part_off = [], [], set()
         self.split_undo, self.split_redo, self.person_k = [], [], None
+        self.person_edits, self.dirty = {}, False
         self.user_keep = {}
         self.folded = set()
         self.total = 0.0
@@ -1820,11 +2117,22 @@ class Main(QMainWindow):
         self.timeline.set_data(0.0, [], None, 5.0)
         self.slider.cuts = []
 
+    def has_cache(self):
+        """当前视频有没有存下分析结果（原片不见了也算没有）。"""
+        try:
+            return cache_path(self.video).exists()
+        except OSError:
+            return False
+
+    def cache_note(self):
+        return (L("当前视频的分析结果会保留，以后再打开不用重新分析。", "The analysis is kept, so opening this video again is instant.") if self.has_cache() else
+                L("当前视频的分析结果没有保留，以后再打开要重新分析。", "The analysis is not kept, so this video must be analyzed again next time."))
+
     def clear_work(self):
         if self.video is None or self.analyze_worker is not None or self.export_worker is not None:
             return
         if self.d is not None:
-            r = QMessageBox.question(self, "清除", "清除当前工作，回到开始界面？\n分析结果会保留，以后再打开同一个视频不用重新分析。",
+            r = QMessageBox.question(self, L("清除", "Clear"), L(f"清除当前工作，回到开始界面？\n{self.cache_note()}", f"Clear the current work and go back to the start?\n{self.cache_note()}"),
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
             if r != QMessageBox.Yes:
                 return
@@ -1832,7 +2140,7 @@ class Main(QMainWindow):
         if self.analyzer:
             self.analyzer.close()  # 回到开始界面：预加载好的识别进程也关掉，释放显存
         self.video = self.info = None
-        self.setWindowTitle("正脸剪辑")
+        self.setWindowTitle(L("正脸剪辑", "Frontal Face Cut"))
         self.ed_out.setText("")
         self.show_toast(False)
         self.show_page_drop()
@@ -1841,8 +2149,11 @@ class Main(QMainWindow):
     def start_analyze(self):
         if self.video is None or self.analyze_worker is not None or self.export_worker is not None:
             return
+        if not os.path.exists(self.video):
+            QMessageBox.warning(self, L("找不到原视频", "Original video not found"), L(f"原视频被移走、改名或删掉了：\n{self.video}\n\n放回原处再试，或重新导入。", f"The original video was moved, renamed or deleted:\n{self.video}\n\nPut it back and try again, or import it again."))
+            return
         if self.d is not None:
-            if QMessageBox.question(self, "重新分析", "用同一个视频重新分析一遍？（会覆盖之前的分析结果）",
+            if QMessageBox.question(self, L("重新分析", "Analyze again"), L("用同一个视频重新分析一遍？（会覆盖之前的分析结果）", "Analyze this video again? This replaces the previous analysis."),
                                     QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
                 return
             try:
@@ -1861,81 +2172,91 @@ class Main(QMainWindow):
         self.analyze_worker.failed.connect(self.on_analyze_failed)
         self.ana_t0, self.ana_t1 = time.perf_counter(), None
         self.drop_prog.setValue(0)
-        self.steps.set_state(0, ["首次使用：为显卡生成加速引擎，约 1～3 分钟，只需一次" if not trt_ready() else "加载识别模型",
-                                 "找人脸 · 认人 · 判断朝向", "几秒钟", ""])
-        self.mascot.text = "准备中…"
-        self.lbl_ana_left.setText("正在启动识别…")
+        self.steps.set_state(0, [L("首次使用：为显卡生成加速引擎，约 1～3 分钟，只需一次", "First run: building the GPU engine, 1–3 min, only once") if not trt_ready() else L("加载识别模型", "Loading models"),
+                                 L("找人脸 · 认人 · 判断朝向", "Faces · people · angles"), L("几秒钟", "A few seconds"), ""])
+        self.mascot.text = L("准备中…", "Preparing…")
+        self.lbl_ana_left.setText(L("正在启动识别…", "Starting…"))
         self.lbl_ana_right.setText("")
         self._set_stats(0, 0, 0)
         self.show_page_drop()
         self._start_thread(self.analyze_worker)
 
     def _start_thread(self, worker):
-        th = QThread(self)
-        worker.moveToThread(th)
-        th.started.connect(worker.run)
-        th.start()
+        th = WorkerThread(worker, self)
+        th.finished.connect(self._thread_done)
         self._threads.append((th, worker))
+        th.start()
+
+    def _thread_done(self):
+        """后台任务做完就把线程收掉，不越积越多。"""
+        th = self.sender()
+        self._threads = [x for x in self._threads if x[0] is not th]
+        th.wait()
+        th.deleteLater()
 
     def _set_stats(self, faces, frames, speed):
         big = "<span style='font-size:20px; font-weight:bold'>{}</span><br><span style='color:#9AA6B5; font-size:12px'>{}</span>"
-        self.stat_faces.setText(big.format(f"{faces:,}", "找到的人脸"))
-        self.stat_seen.setText(big.format(f"{frames:,}", "看过的画面"))
-        self.stat_speed.setText(big.format(f"{speed:.0f} 倍" if speed > 0 else "—", "速度"))
+        self.stat_faces.setText(big.format(f"{faces:,}", L("找到的人脸", "Faces found")))
+        self.stat_seen.setText(big.format(f"{frames:,}", L("看过的画面", "Frames scanned")))
+        self.stat_speed.setText(big.format(L(f"{speed:.0f} 倍", f"{speed:.0f}×") if speed > 0 else "—", L("速度", "Speed")))
 
     def on_analyze_progress(self, done, total, speed, faces):
         if self.analyze_worker is None or self.analyze_worker.cancel or total <= 0:
             return
         if self.ana_t1 is None:  # 第一次收到进度 = 模型加载好了
             self.ana_t1 = time.perf_counter()
-            self.steps.set_sub(0, f"用时 {human(self.ana_t1 - self.ana_t0)}")
+            self.steps.set_sub(0, L(f"用时 {human(self.ana_t1 - self.ana_t0)}", f"Took {human(self.ana_t1 - self.ana_t0)}"))
         cur = 2 if done >= total - 0.01 else 1
         self.steps.set_state(cur)
-        self.mascot.text = "在找正脸…" if cur == 1 else "整理一下…"
+        self.mascot.text = L("在找正脸…", "Finding faces…") if cur == 1 else L("整理一下…", "Tidying up…")
         self.drop_prog.setValue(int(done / total * 1000))
-        self.lbl_ana_left.setText(f"已看 <b>{fmt(done)}</b> / {fmt(total)}")
+        self.lbl_ana_left.setText(L(f"已看 <b>{fmt(done)}</b> / {fmt(total)}", f"Scanned <b>{fmt(done)}</b> / {fmt(total)}"))
         if cur == 2:
-            self.lbl_ana_right.setText("马上好")
-        elif speed > 0 and done > 0:
-            self.lbl_ana_right.setText(f"约剩 <b>{human((total - done) / speed)}</b>")
+            self.lbl_ana_right.setText(L("马上好", "Almost done"))
+        elif speed > 0 and done > total * 0.03:   # 刚开始几秒速度还没上来，估出来会偏大很多
+            self.lbl_ana_right.setText(L(f"约剩 <b>{human((total - done) / speed)}</b>", f"About <b>{human((total - done) / speed)}</b> left"))
         else:
-            self.lbl_ana_right.setText("正在看第一段…")
+            self.lbl_ana_right.setText(L("正在估算时间…", "Estimating time…"))
         self._set_stats(faces, int(done * 5), speed if done > 0 else 0)
 
     def cancel_analyze(self):
         if self.analyze_worker:
             self.analyze_worker.cancel = True
-            self.mascot.text = "正在取消…"
-            self.lbl_ana_left.setText("正在取消…")
+            self.mascot.text = L("正在取消…", "Cancelling…")
+            self.lbl_ana_left.setText(L("正在取消…", "Cancelling…"))
 
-    def on_analyze_failed(self, msg):
+    def on_analyze_failed(self, msg, detail=""):
         self.analyze_worker = None
         if self.analyzer:
             self.analyzer.close()
         self.show_page_drop()
         if msg != "已取消":
-            QMessageBox.warning(self, "分析失败", msg)
+            self._fail(L("分析失败", "Analysis failed"), msg, detail)
 
     def on_analyzed(self, d):
+        cached, prep = self.analyze_worker.cached, self.analyze_worker.prep
         self.analyze_worker = None
         el = time.perf_counter() - self.t_analyze
         self.d = d
-        self.cuts = R.shot_cuts(d)
-        self.tid = R.tracks(d, self.cuts)
-        self.persons = R.people(d)
+        self.cuts, self.tid, self.persons = prep
         self.show_page_work()
-        cached = el < 2
-        self.chip_time.setText("已分析过" if cached else
-                               f"分析 <span style='color:#EEF1F5'>{fmt(el)}</span> · {float(d['duration']) / max(el, 0.1):.0f}倍速")
+        self.ana_info = (cached, el)
+        self._show_chip_time()
         if self.analyzer:
             self.analyzer.close()  # 识别进程用完就关，释放约 5GB 内存
-        self.chip_time.setVisible(True)
         self._fill_people()
         if not self.persons:
-            self.lbl_where.setText("没有找到清楚的人脸")
+            self._show_no_segs()
             self.update_summary()
             return
         self.select_person(0)
+
+    def _show_chip_time(self):
+        cached, el = self.ana_info
+        x = float(self.d["duration"]) / max(el, 0.1)
+        self.chip_time.setText(L("已分析过", "Already analyzed") if cached else L(f"分析 <span style='color:#EEF1F5'>{fmt(el)}</span> · {x:.0f}倍速",
+                                                        f"Analyzed in <span style='color:#EEF1F5'>{fmt(el)}</span> · {x:.0f}×"))
+        self.chip_time.setVisible(True)
 
     # ================================================================ 人物
     def _clear_people(self):
@@ -1954,6 +2275,7 @@ class Main(QMainWindow):
         if not main:
             main = list(range(min(3, len(self.persons))))
         others = [k for k in range(len(self.persons)) if k not in main][:18]
+        self.main_persons = main
         jobs = []
         for k, p in enumerate(self.persons):
             if k not in main and k not in others:
@@ -1966,8 +2288,9 @@ class Main(QMainWindow):
             grid.addWidget(c, n // 3, n % 3)
             jobs.append((("p", k), float(self.d["frame"][p.rep]) / float(self.d["fps"]), tuple(self.d["box"][p.rep]), 76, 92))
         self.btn_more.setVisible(bool(others))
-        self.btn_more.setText(f"其他 {len(others)} 人（出现很少）▾")
+        self.btn_more.setText(L(f"其他 {len(others)} 人（出现很少）▾", f"{len(others)} more (rarely seen) ▾"))
         self.run_thumbs("p", jobs)
+        QTimer.singleShot(0, self._fit_window)   # 人物多一排少一排，左栏高度会变
 
     def toggle_others(self):
         v = not self.others_w.isVisible()
@@ -1981,10 +2304,12 @@ class Main(QMainWindow):
             if c:
                 c.set_selected(c.idx == k)
         if k != self.person_k:
-            # 分割是按这个人的成片切的，换人后旧分割线会落到别处，清掉
-            self.splits, self.part_off, self.split_undo, self.split_redo = [], set(), [], []
-            self.user_keep = {}
-            self.folded = set()
+            # 分割是按这个人的成片切的，不能带到别人身上：各人存各人的，点回来再还原
+            if self.person_k is not None:
+                self.person_edits[self.person_k] = (self.splits, self.part_off, self.split_undo, self.split_redo,
+                                                    self.user_keep, self.folded, self.dirty)
+            (self.splits, self.part_off, self.split_undo, self.split_redo,
+             self.user_keep, self.folded, self.dirty) = self.person_edits.pop(k, ([], set(), [], [], {}, set(), False))
             self.person_k = k
         self.target, _ = R.lock(self.d, self.persons[k].center, self.tid)
         self._prepare_head_faces()
@@ -2024,11 +2349,13 @@ class Main(QMainWindow):
         for k, v in enumerate(R.PRESETS.values()):
             self.preset_group.button(k).setChecked(v == cur)
         self.preset_group.setExclusive(True)
-        self.btn_adv.setText(f"细调　最短片段 {self.sp_min.value():g} 秒　{'▴' if self.adv_w.isVisible() else '▾'}")
+        self._sync_head_text()
+        self.btn_adv.setText(L(f"细调　最短片段 {self.sp_min.value():g} 秒　{'▴' if self.adv_w.isVisible() else '▾'}", f"More: shortest clip {self.sp_min.value():g}s {'▴' if self.adv_w.isVisible() else '▾'}"))
 
     def _set_angles(self, yaw, pitch):
         for w, v in ((self.sp_yaw, yaw), (self.sp_pitch, pitch)):
             w.blockSignals(True); w.setValue(v); w.blockSignals(False)
+        self._sync_head_text()
 
     def on_preset(self, k):
         yaw, pitch = list(R.PRESETS.values())[k]
@@ -2059,7 +2386,7 @@ class Main(QMainWindow):
         if self.d is not None and self.target is not None:
             idx = self.target[self.target >= 0]
             if len(idx):
-                fh = np.array([R.face_h(self.d, i) for i in idx])
+                fh = R.face_hs(self.d, idx)
                 self.head_faces = (idx, self.d["yaw"][idx], self.d["pitch"][idx], fh)
         self.update_head_photo()
 
@@ -2069,14 +2396,14 @@ class Main(QMainWindow):
         v = a if side else b
         key = ("y" if side else "p", int(round(v / 5) * 5))
         if side:
-            word = "正面" if key[1] == 0 else f"侧 {abs(key[1])}°"
+            word = L("正面", "front") if key[1] == 0 else L(f"侧 {abs(key[1])}°", f"side {abs(key[1])}°")
         else:
-            word = f"{'低头' if key[1] > 0 else '抬头'} {abs(key[1])}°"
+            word = L(f"{'低头' if key[1] > 0 else '抬头'} {abs(key[1])}°", f"{'down' if key[1] > 0 else 'up'} {abs(key[1])}°")
         if self.head_faces is None or self.d is None:
             self.head_want = None
             self.head_photo.setPixmap(QPixmap())
-            self.head_photo.setText("识别视频后\n这里显示\n真实画面")
-            self.head_cap.setText(f"← 人头现在：{word}")
+            self.head_photo.setText(L("识别视频后\n这里显示\n真实画面", "A real frame\nshows here\nafter analysis"))
+            self.head_cap.setText(word)
             return
         self.head_want = key
         if key not in self.head_pix:
@@ -2101,15 +2428,15 @@ class Main(QMainWindow):
         pix = self.head_pix.get(key)
         if pix is None:
             self.head_photo.setPixmap(QPixmap())
-            self.head_photo.setText("视频里\n没有这个\n角度的脸")
-            self.head_cap.setText(f"<span style='color:#F2A33A'>← 视频里没有{word}的脸</span>")
+            self.head_photo.setText(L("视频里\n没有这个\n角度的脸", "No face at\nthis angle\nin the video"))
+            self.head_cap.setText(L(f"<span style='color:#F2A33A'>没有{word}</span>", f"<span style='color:#F2A33A'>no {word}</span>"))
         elif isinstance(pix, QPixmap):
             self.head_photo.setPixmap(pix)
-            self.head_cap.setText(f"← 视频里{word}的样子")
+            self.head_cap.setText(L(f"片中{word}", f"seen: {word}"))
         else:   # 还在读图：先显示读取中，免得和说明对不上
             self.head_photo.setPixmap(QPixmap())
-            self.head_photo.setText("读取中…")
-            self.head_cap.setText(f"← 视频里{word}的样子")
+            self.head_photo.setText(L("读取中…", "Loading…"))
+            self.head_cap.setText(L(f"片中{word}", f"seen: {word}"))
 
     def toggle_adv(self):
         self.adv_w.setVisible(not self.adv_w.isVisible())
@@ -2120,14 +2447,17 @@ class Main(QMainWindow):
         self.schedule_recompute()
 
     def schedule_recompute(self):
-        self.lbl_strict.setText(f"断 {self.tolerance():.1f} 秒内不切")
+        self.lbl_strict.setText(L(f"转头 {self.tolerance():.1f} 秒内不剪断", f"keep turns under {self.tolerance():.1f}s"))
         self._sync_preset()
         self.recompute_timer.start(150)
 
-    def recompute(self):
+    def _save_rules(self):
         self.settings.update(yaw=self.sp_yaw.value(), pitch=self.sp_pitch.value(), keep=self.sl_strict.value(), far=self.far_key(),
                              min_len=self.sp_min.value(), len_mode=self.len_group.checkedId(), len_custom=self.sp_len.value())
         save_settings(self.settings)
+
+    def recompute(self):
+        self._save_rules()
         if self.d is None or self.target is None:
             return
         ru = self.rules()
@@ -2148,16 +2478,21 @@ class Main(QMainWindow):
         self.seg_cards = []
 
     def _fill_segs(self):
-        self._clear_segs()
+        for c in self.seg_cards[len(self.segs):]:
+            c.deleteLater()
+        del self.seg_cards[len(self.segs):]
         jobs = []
         for i, s in enumerate(self.segs):
-            c = SegCard(i, s)
-            c.toggle_press.connect(self.on_toggle_press)
-            c.drag_to.connect(self.on_drag_to)
-            c.drag_end.connect(self.on_drag_end)
-            c.clicked.connect(self.on_seg_click)
-            self.seg_layout.insertWidget(self.seg_layout.count() - 1, c)
-            self.seg_cards.append(c)
+            if i < len(self.seg_cards):
+                self.seg_cards[i].bind(i, s)
+            else:
+                c = SegCard(i, s)
+                c.toggle_press.connect(self.on_toggle_press)
+                c.drag_to.connect(self.on_drag_to)
+                c.drag_end.connect(self.on_drag_end)
+                c.clicked.connect(self.on_seg_click)
+                self.seg_layout.insertWidget(self.seg_layout.count() - 1, c)
+                self.seg_cards.append(c)
             if i < 300:
                 jobs.append((("s", i), s.start + min(1.0, s.length / 2), None, 112, 63))
         self.run_thumbs("s", jobs)
@@ -2178,9 +2513,10 @@ class Main(QMainWindow):
         total = sum(b - a for a, b, _ in picked)
         self.mode_wrap.setVisible(len(picked) >= 2)
         groups = len(parts) if len(parts) >= 2 and self.segs else 0
-        unit = "个文件" if self.split_each() and len(picked) >= 2 else "段"
-        self.lbl_seg_head.setText(f"<b style='font-size:14px'>片段</b>  <span style='color:#9AA6B5;font-size:12px'>{len(self.segs)} 个 · 已选 {len(kept)}"
-                                  + (f" · 分 {groups} {unit}" if groups else "") + "</span>")
+        files = self.split_each() and len(picked) >= 2
+        split = L(f" · 分 {groups} {'个文件' if files else '段'}", f" · {many(groups, 'file' if files else 'part')}") if groups else ""
+        self.lbl_seg_head.setText(L("<b style='font-size:14px'>片段</b>", "<b style='font-size:14px'>Clips</b>") + "  <span style='color:#9AA6B5;font-size:12px'>"
+                                  + L(f"{len(self.segs)} 个 · 已选 {len(kept)}", f"{len(self.segs)} · {len(kept)} selected") + split + "</span>")
         self._layout_groups(parts)
         n = len(picked) if self.split_each() else min(1, len(picked))
         if kept and not picked:
@@ -2192,20 +2528,21 @@ class Main(QMainWindow):
         self.slider.update()
         if not self.info or total <= 0:
             self.lbl_sum.setText("<span style='font-size:22px; font-weight:bold'>00:00</span>"
-                                 f"<span style='color:#9AA6B5; font-size:12px'>　{'分析后显示' if self.d is None else '还没有要导出的内容'}</span>")
-            self.lbl_go2.setText("" if self.d is None else "所有段都不要了" if kept else "先勾选片段")
+                                 f"<span style='color:#9AA6B5; font-size:12px'>　{L('分析后显示', 'after analysis') if self.d is None else L('还没有要导出的内容', 'nothing to export')}</span>")
+            self.lbl_go2.setText("" if self.d is None else L("所有段都不要了", "All parts skipped") if kept else L("先勾选片段", "Select clips first") if self.segs else L("没有可导出的片段", "Nothing to export"))
             return
         px = self.info.width * self.info.height / (1920 * 1080)
-        est_size = total * 10e6 * px / 8      # 显卡编码 1080p 约 10Mbps
-        est_time = total / 20 + 3             # 实测约 20 倍速
+        fps = self.info.fps or 30.0
+        est_size = total * 10e6 * px * fps / 30 / 8   # 显卡编码 1080p 30 帧约 10Mbps，画面越大、帧率越高越大
+        est_time = 1.5 + total * fps * px / 750       # 实测每秒约编 750 张 1080p 画面（4K 60 帧约 3.5 倍速）
         self.lbl_sum.setText(f"<span style='font-size:22px; font-weight:bold'>{fmt(total)}</span>"
-                             f"<span style='color:#9AA6B5; font-size:12px'>　约 {size_text(est_size)} · 原画质 {min(self.info.width, self.info.height)}p</span>")
+                             f"<span style='color:#9AA6B5; font-size:12px'>　{L('约', '~')} {size_text(est_size)} · {L('原画质 ', '')}{min(self.info.width, self.info.height)}p</span>")
         if kept and not picked:
-            self.lbl_go2.setText("所有段都不要了")
+            self.lbl_go2.setText(L("所有段都不要了", "All parts skipped"))
         elif kept:
-            self.lbl_go2.setText((f"{n} 个文件 · " if len(picked) > 1 else "") + f"约 {human(est_time)}")
+            self.lbl_go2.setText((L(f"{n} 个文件 · ", f"{many(n, 'file')} · ") if len(picked) > 1 else "") + L(f"约 {human(est_time)}", f"about {human(est_time)}"))
         else:
-            self.lbl_go2.setText("先勾选片段" if self.d is not None else "")
+            self.lbl_go2.setText(L("先勾选片段", "Select clips first") if self.d is not None else "")
 
     def update_timeline(self):
         fps = float(self.d["fps"])
@@ -2305,7 +2642,7 @@ class Main(QMainWindow):
                 self.seek_source(s.start)
             else:
                 self.set_mode("check", at=s.start)
-                self.flash("这段没勾选，已切到「原片检查」给你看（勾上它就会进成片）", 4)
+                self.flash(L("这段没勾选，已切到「原片检查」给你看", "Clip not selected, showing the original"), 4)
 
     def run_thumbs(self, kind, jobs):
         old = self.thumb_workers.get(kind)
@@ -2325,7 +2662,7 @@ class Main(QMainWindow):
         elif kind == "p" and k < len(self.person_cards) and self.person_cards[k]:
             self.person_cards[k].set_pix(pix)
         elif kind == "s" and k < len(self.seg_cards):
-            self.seg_cards[k].thumb.setPixmap(pix)
+            self.seg_cards[k].set_pix(pix)
         elif kind == "h":
             self.head_pix[k] = pix
             if k == self.head_want:
@@ -2353,14 +2690,16 @@ class Main(QMainWindow):
 
     def _show_split_hint(self):
         """常驻引导：没分割时教怎么分，分了以后教怎么选段。"""
-        if self.d is None or not self.kept():
+        if self.export_worker is not None:
+            text = L("正在导出，导完就能继续改；现在可以先播放看看", "Exporting. Editing is paused")
+        elif self.d is None or not self.kept():
             text = ""
         elif self.mode == "check":
-            text = "在绿色成片部分也能按 C 分割"
+            text = L("在绿色成片部分也能按 C 分割", "Press C on green to split")
         elif not self.splits:
-            text = "想分成几段？播到分界处按 C"
+            text = L("想分成几段？播到分界处按 C", "Press C to split at a boundary")
         else:
-            text = "点段号：要/不要这段　·　右键白线删除"
+            text = L("点段号：要/不要这段　·　右键白线删除", "Click a number to keep/skip it")
         self.lbl_split_hint.setText(text)
 
     # ---------- 分割段：成片时间 <-> 原片时间
@@ -2394,11 +2733,23 @@ class Main(QMainWindow):
         bounds = [(0.0, None)] + edges + [(total, None)]
         return [(bounds[k][0], bounds[k + 1][0], bounds[k][1]) for k in range(len(bounds) - 1)]
 
+    def _seek(self, t, how="absolute+exact"):
+        """跳到播放器时间 t。视频还在载入时播放器不接受跳转：先记下来，载入完由 _tick 补跳。"""
+        if self._pos is not None:
+            try:
+                self.player.seek(t, how)
+                self._want = None
+                return
+            except SystemError:   # 位置是上一次载入留下的，其实还没载入完
+                pass
+        self._want = t
+        self._load_src = t if self.mode == "check" else self.comp_to_src(t)
+
     def seek_comp(self, c):
         if self.mode == "check":
             self.seek_source(self.comp_to_src(c))
         else:
-            self.player.seek(c, "absolute+exact")
+            self._seek(c)
 
     def toggle_part(self, k, on):
         self.push_undo()
@@ -2424,6 +2775,7 @@ class Main(QMainWindow):
             self.update_summary()
 
     def push_undo(self):
+        self.dirty = True
         self.show_toast(False)   # 导出提示让位，露出成片时长
         self.split_undo.append(self._snap())
         del self.split_undo[:-50]
@@ -2433,32 +2785,34 @@ class Main(QMainWindow):
         if self.export_worker is not None:
             return
         if not self.split_undo:
-            self.flash("没有可以撤销的操作")
+            self.flash(L("没有可以撤销的操作", "Nothing to undo"))
             return
         self.show_toast(False)
+        self.dirty = True
         self.split_redo.append(self._snap())
         self._restore(self.split_undo.pop())
-        self.flash("已撤销")
+        self.flash(L("已撤销", "Undone"))
 
     def redo_split(self):
         if self.export_worker is not None:
             return
         if not self.split_redo:
-            self.flash("没有可以恢复的操作")
+            self.flash(L("没有可以恢复的操作", "Nothing to redo"))
             return
         self.show_toast(False)
+        self.dirty = True
         self.split_undo.append(self._snap())
         self._restore(self.split_redo.pop())
-        self.flash("已恢复")
+        self.flash(L("已恢复", "Redone"))
 
     def clear_splits(self):
         if not self.splits and not self.part_off:
-            self.flash("现在没有分割")
+            self.flash(L("现在没有分割", "There are no splits"))
             return
         self.push_undo()
         self.splits, self.part_off = [], set()
         self.update_summary()
-        self.flash("已清空分割（Ctrl+Z 可撤回）")
+        self.flash(L("已清空分割（Ctrl+Z 可撤回）", "Splits cleared (Ctrl+Z to undo)"))
 
     def split_each(self):
         """分开导出（每段一个文件）；默认合并成一个。"""
@@ -2503,21 +2857,21 @@ class Main(QMainWindow):
                 count[g2] += 1
                 sel[g2] += sg.keep
             j = next((j for j, b in enumerate(bounds) if sg.start < b < sg.end - 0.01), None)
-            c.set_span(f"后半在第 {j + 2} 段" if j is not None else "")
+            c.set_span(L(f"后半在第 {j + 2} 段", f"into part {j + 2}") if j is not None else "")
             c.setVisible(keys[g] not in self.folded)
         picked = [k for k in keys if k not in self.part_off]
         each = self.split_each() and len(picked) >= 2
         for g in reversed(range(n_groups)):
             k, on = keys[g], keys[g] not in self.part_off
-            title = f"文件 {picked.index(k) + 1}" if each and on else f"第 {g + 1} 段"
-            info = (f"{count[g]} 个片段 · 已选 {sel[g]} · {fmt(parts[g][1] - parts[g][0])}" if on
-                    else f"{count[g]} 个片段 · 不导出")
+            title = L(f"文件 {picked.index(k) + 1}", f"File {picked.index(k) + 1}") if each and on else L(f"第 {g + 1} 段", f"Part {g + 1}")
+            info = (L(f"{count[g]} 个片段 · 已选 {sel[g]} · {fmt(parts[g][1] - parts[g][0])}", f"{many(count[g], 'clip')} · {sel[g]} on · {fmt(parts[g][1] - parts[g][0])}") if on
+                    else L(f"{count[g]} 个片段 · 不导出", f"{many(count[g], 'clip')} · skipped"))
             h = self.group_heads[g]
             h.set_data(g, title, info, on, k in self.folded, g == self.hot_group)
             at = next((i for i, x in enumerate(gi) if x >= g), len(self.segs))
             self.seg_layout.insertWidget(at, h)
             h.show()
-        self.btn_fold_all.setText("全部展开" if all(k in self.folded for k in keys) else "全部收起")
+        self.btn_fold_all.setText(L("全部展开", "Expand all") if all(k in self.folded for k in keys) else L("全部收起", "Collapse all"))
 
     def on_group_click(self, g):
         parts = self.parts()
@@ -2553,11 +2907,11 @@ class Main(QMainWindow):
         if not 0 <= i < len(parts):
             return ""
         if parts[i][2] in self.part_off:
-            return f"第 {i + 1} 段：不要，不导出\n点一下：重新要这段"
+            return L(f"第 {i + 1} 段：不要，不导出\n点一下：重新要这段", f"Part {i + 1}: skipped, not exported\nClick to keep it again")
         picked = [k for _, _, k in parts if k not in self.part_off]
         if self.split_each() and len(picked) >= 2:
-            return f"第 {i + 1} 段 → 导出成第 {picked.index(parts[i][2]) + 1} 个文件\n点一下：不要这段"
-        return f"第 {i + 1} 段（要的段合并成 1 个文件）\n点一下：不要这段"
+            return L(f"第 {i + 1} 段 → 导出成第 {picked.index(parts[i][2]) + 1} 个文件\n点一下：不要这段", f"Part {i + 1} → file {picked.index(parts[i][2]) + 1}\nClick to skip it")
+        return L(f"第 {i + 1} 段（要的段合并成 1 个文件）\n点一下：不要这段", f"Part {i + 1} (kept parts are merged into 1 file)\nClick to skip it")
 
     def on_bar_cuts(self):
         """进度条上拖动或右键删掉了分割线：换算回原片时间，勾选状态跟着线走。"""
@@ -2579,7 +2933,7 @@ class Main(QMainWindow):
     def explain(self, t):
         """R.explain 加上「删掉的段」。"""
         if any(a <= t < b for a, b in self.removed) and any(s.keep and s.start <= t < s.end for s in self.segs):
-            return "✂ 删掉的段", R.CUT
+            return L("✂ 删掉的段", "✂ removed part"), R.CUT
         return R.explain(self.d, self.target, self.reasons, self.segs, self.rules(), t)
 
     def set_mode(self, mode, at=None):
@@ -2599,6 +2953,8 @@ class Main(QMainWindow):
             self.offsets, self.total = [], float(self.d["duration"])
             self.slider.setRange(0, int(self.total * 10))
             self._overlay_key = None
+            self._show_empty()
+            self._pos, self._load_src, self._want = None, src_t, None
             self.player.loadfile(self.video, start=f"{(src_t or 0.0):.3f}")
         self.player.pause = paused
         self.update_summary()
@@ -2614,13 +2970,20 @@ class Main(QMainWindow):
         if not kept:
             self.player.command("stop")
             self.lbl_time.setText("00:00 / 00:00")
-            self.lbl_where.setText("没选片段" if self.segs else "没有符合的片段，调宽松或换人")
+            self.lbl_where.setText("")
+            if self.segs:
+                self._show_empty(L("还没勾选片段", "No clips selected"), L("在右边勾选想要的片段，这里就能预览成片", "Select clips on the right to preview the result here"), lambda: self.set_all(True), L("全选", "All"))
+            else:
+                self._show_no_segs()
             return
+        self._show_empty()
+        self._want = None
         path = Path(self.video).as_posix()
         n = len(path.encode("utf-8"))
         edl = "edl://" + ";".join(f"%{n}%{path},{s.start:.3f},{s.length:.3f}" for s in kept)
         pos = self.composite_of(src_t) if src_t is not None else 0.0
         paused = bool(self.player.pause)
+        self._pos, self._load_src = None, src_t
         self.player.loadfile(edl, start=f"{pos:.3f}")
         self.player.pause = paused
 
@@ -2636,9 +2999,9 @@ class Main(QMainWindow):
     def current_source_time(self):
         if self.video is None:
             return None
-        pos = self.player.time_pos
-        if pos is None:
-            return None
+        pos = self._pos
+        if pos is None or self._want is not None:
+            return self._load_src   # 还在载入：就当已经到了要去的地方
         if self.mode == "check":
             return pos
         for off, s in zip(self.offsets, self.kept()):
@@ -2648,9 +3011,9 @@ class Main(QMainWindow):
 
     def seek_source(self, src_t):
         if self.mode == "check":
-            self.player.seek(src_t, "absolute+exact")
+            self._seek(src_t)
         elif self.offsets:
-            self.player.seek(self.composite_of(src_t), "absolute+exact")
+            self._seek(self.composite_of(src_t))
 
     def on_timeline(self, t):
         if self.d is None:
@@ -2666,9 +3029,14 @@ class Main(QMainWindow):
             self.player.pause = not self.player.pause
 
     def step(self, sec):
-        pos = self.player.time_pos
+        if self._want is not None:
+            pos = self._want
+        elif self._pos is None and self._load_src is not None:   # 还在载入：从要去的位置算起（问播放器会拿到旧位置）
+            pos = self._load_src if self.mode == "check" else self.composite_of(self._load_src)
+        else:
+            pos = self.player.time_pos
         if pos is not None and self.total > 0:
-            self.player.seek(max(0.0, min(self.total - 0.05, pos + sec)), "absolute+exact")
+            self._seek(max(0.0, min(self.total - 0.05, pos + sec)))
 
     def toggle_mute(self):
         if self.sl_vol.value() == 0:   # 音量拉到 0 时点喇叭 = 把声音打开
@@ -2681,7 +3049,7 @@ class Main(QMainWindow):
     def _show_vol_icon(self):
         silent = self.sl_vol.value() == 0 or bool(self.player.mute)
         self.btn_mute.setText(ICON_MUTE if silent else ICON_VOL)
-        self.btn_mute.setToolTip("打开声音（M）" if silent else "静音（M）")
+        self.btn_mute.setToolTip(L("打开声音（M）", "Unmute (M)") if silent else L("静音（M）", "Mute (M)"))
 
     def on_volume(self, v):
         self.player.volume = v
@@ -2692,11 +3060,11 @@ class Main(QMainWindow):
         save_settings(self.settings)
 
     def on_slider_move(self, v):
-        self.player.seek(v / 10, "absolute+keyframes")
+        self._seek(v / 10, "absolute+keyframes")
 
     def on_slider_release(self):
         self.dragging = False
-        self.player.seek(self.slider.value() / 10, "absolute+exact")
+        self._seek(self.slider.value() / 10)
 
     def reason_short(self, t):
         if self.d is None or self.reasons is None:
@@ -2738,7 +3106,7 @@ class Main(QMainWindow):
             y1, y2 = mt + y1 * sy, mt + y2 * sy
             ev.append(f"{{\\an7\\pos(0,0)\\shad0\\bord3\\1a&HFF&\\3c{col}\\p1}}"
                       f"m {x1:.0f} {y1:.0f} l {x2:.0f} {y1:.0f} l {x2:.0f} {y2:.0f} l {x1:.0f} {y2:.0f} l {x1:.0f} {y1:.0f}{{\\p0}}")
-            tag = f"左右 {abs(float(d['yaw'][i])):.0f}° · {'低头' if d['pitch'][i] > 0 else '抬头'} {abs(float(d['pitch'][i])):.0f}°"
+            tag = L(f"左右 {abs(float(d['yaw'][i])):.0f}° · {'低头' if d['pitch'][i] > 0 else '抬头'} {abs(float(d['pitch'][i])):.0f}°", f"side {abs(float(d['yaw'][i])):.0f}° · {'down' if d['pitch'][i] > 0 else 'up'} {abs(float(d['pitch'][i])):.0f}°")
             ev.append(f"{{\\an7\\pos({x1:.0f},{y2 + 6:.0f})\\fs{int(fs * 0.75)}\\bord2\\shad0\\3c&H000000&\\1c{col}\\b1}}{tag}")
         bw = int(fs * 0.62 * sum(2 if ord(c) > 255 else 1 for c in title) + 28)
         bh = fs * 1.9
@@ -2752,15 +3120,18 @@ class Main(QMainWindow):
     def _tick(self):
         if self.d is None or self.pages.currentIndex() != 1:
             return
-        self.btn_play.setText(ICON_PLAY if self.player.pause else ICON_PAUSE)
-        pos = self.player.time_pos
+        self.btn_play.setText(ICON_PLAY if self._paused else ICON_PAUSE)
+        pos = self._pos
         if pos is None:
+            return
+        if self._want is not None:   # 载入完了：补上载入中拖到的位置
+            self._seek(self._want)
             return
         if not self.dragging:
             self.slider.blockSignals(True)
             self.slider.setValue(int(pos * 10))
             self.slider.blockSignals(False)
-        if self.mode == "preview" and self.part_off and not self.player.pause and not self.dragging:
+        if self.mode == "preview" and self.part_off and not self._paused and not self.dragging:
             # 播放时跳过不要的段：看到的就是导出的
             parts = self.parts()
             for a, b, k in parts:
@@ -2769,7 +3140,7 @@ class Main(QMainWindow):
                     if nxt is None:
                         self.player.pause = True
                     else:
-                        self.player.seek(nxt, "absolute+exact")
+                        self._seek(nxt)
                     return
         if self.mode == "preview" and self.part_off:
             # 成片时间只算要导出的段
@@ -2788,14 +3159,22 @@ class Main(QMainWindow):
         if st is None:
             return
         if self.mode == "check":
-            text = f"原片 {fmt(st)} · {self.reason_short(st)}"
+            text = L(f"原片 {fmt(st)} · {self.reason_short(st)}", f"Original {fmt(st)} · {self.reason_short(st)}")
             self.draw_overlay(st)
         else:
-            text = f"成片 {fmt(pos)} ← 原片 {fmt(st)}"
+            text = L(f"成片 {fmt(pos)} ← 原片 {fmt(st)}", f"Result {fmt(pos)} ← original {fmt(st)}")
         self.lbl_where.setText(text)
 
     # ================================================================ 快捷键
     def eventFilter(self, obj, e):
+        if e.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease) and isinstance(obj, QWidget):
+            # 数字框改完，点别处或点它的上下箭头后就交还键盘，不然空格、← → 一直不管用
+            fw = QApplication.focusWidget()
+            if isinstance(fw, QAbstractSpinBox):
+                pos = fw.mapFromGlobal(e.globalPosition().toPoint())
+                inside = fw.rect().contains(pos)
+                if not inside or (e.type() == QEvent.MouseButtonRelease and not fw.lineEdit().geometry().contains(pos)):
+                    fw.clearFocus()
         if e.type() == QEvent.KeyPress and self.isActiveWindow() and self.pages.currentIndex() == 1:
             k = e.key()
             fw = QApplication.focusWidget()
@@ -2811,7 +3190,13 @@ class Main(QMainWindow):
             if not typing and ctrl and k == Qt.Key_Z:
                 self.undo_split()
                 return True
-            if isinstance(fw, (QLineEdit, QAbstractSpinBox)):
+            if isinstance(fw, QAbstractSpinBox):
+                if k in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Escape):   # 输完按回车：数字生效，键盘交还
+                    fw.clearFocus()
+                    return True
+                if k not in (Qt.Key_Space, Qt.Key_Tab, Qt.Key_Backtab, Qt.Key_M):   # 数字、← → 留给数字框
+                    return False
+            elif isinstance(fw, QLineEdit):
                 return False
             if k == Qt.Key_Space:
                 self.toggle_play()
@@ -2833,7 +3218,7 @@ class Main(QMainWindow):
         if not self.video:
             return
         cur = self.ed_out.text() or self.default_out()
-        out, _ = QFileDialog.getSaveFileName(self, "成片保存到", cur, "MP4 (*.mp4)")
+        out, _ = QFileDialog.getSaveFileName(self, L("成片保存到", "Save the result as"), cur, "MP4 (*.mp4)")
         if out:
             self.ed_out.setText(out)
             self.out_custom = True
@@ -2841,16 +3226,19 @@ class Main(QMainWindow):
     def _show_out(self, text):
         if text:
             self.lbl_out_name.setText(Path(text).name)
-            self.lbl_out_dir.setText(str(Path(text).parent).rstrip(os.sep) + os.sep)
             self.lbl_out_dir.setToolTip(text)
+            QTimer.singleShot(0, self._fit_window)
         else:
-            self.lbl_out_name.setText("导入视频后自动生成")
+            self.lbl_out_name.setText(L("导入视频后自动生成", "Set after import"))
             self.lbl_out_dir.setText("")
+            self.lbl_out_dir.setToolTip("")
 
     def open_out_dir(self):
         d = Path(self.ed_out.text()).parent if self.ed_out.text() else None
         if d and d.exists():
             os.startfile(str(d))
+        elif d:
+            QMessageBox.information(self, L("还没有这个文件夹", "Folder not created yet"), L(f"{d}\n\n导出时会自动创建。", f"{d}\n\nIt will be created when you export."))
 
     def add_cut(self):
         """在播放位置分割（成片预览、原片检查都能用）。"""
@@ -2862,7 +3250,7 @@ class Main(QMainWindow):
             return
         if self.mode == "check":
             if not any(sg.start <= pos < sg.end for sg in kept):
-                self.flash("这里不在成片里，播到成片部分再分割")
+                self.flash(L("这里不在成片里，播到成片部分再分割", "Not in the result. Split on green"))
                 return
             src, c = pos, self.src_to_comp(pos)
         else:
@@ -2870,10 +3258,10 @@ class Main(QMainWindow):
             src = self.comp_to_src(c)
         total = sum(sg.length for sg in kept)
         if c < 1.0 or c > total - 1.0:
-            self.flash("开头和结尾本来就是分界，不用分割")
+            self.flash(L("开头和结尾本来就是分界，不用分割", "Already a boundary here"))
             return
         if any(abs(c - a) < 1.0 for a, _, _ in self.parts()[1:]):
-            self.flash("这里已经分割过了")
+            self.flash(L("这里已经分割过了", "There is already a split here"))
             return
         self.push_undo()
         self.splits.append(float(src))
@@ -2887,14 +3275,14 @@ class Main(QMainWindow):
         self.settings["hide_thumb"] = not self.settings.get("hide_thumb", False)
         save_settings(self.settings)
         self._apply_thumb_hidden()
-        self.thumb_cap.setText("点右上角可显示画面" if self.settings["hide_thumb"] else "点右上角可隐藏画面")
+        self.thumb_cap.setText(L("点右上角可显示画面", "Use the top-right button to show the picture") if self.settings["hide_thumb"] else L("点右上角可隐藏画面", "Use the top-right button to hide the picture"))
 
     def _apply_thumb_hidden(self):
         h = bool(self.settings.get("hide_thumb", False))
         self.thumb_blur.setEnabled(h)
         self.thumb_hidden.setVisible(h)
         self.eye_icon.setPixmap(eye_pixmap(not h, 16))
-        self.eye_text.setText("显示画面" if h else "隐藏画面")
+        self.eye_text.setText(L("显示画面", "Show") if h else L("隐藏画面", "Hide"))
         self.eye.adjustSize()
         self.eye.setFixedHeight(30)
         self.eye.move(400 - self.eye.width() - 8, 8)
@@ -2919,7 +3307,7 @@ class Main(QMainWindow):
             if not out:
                 return
         if os.path.abspath(out) == os.path.abspath(self.video):
-            QMessageBox.warning(self, "不能覆盖原片", "请换一个文件名")
+            QMessageBox.warning(self, L("不能覆盖原片", "Can't overwrite the original"), L("请换一个文件名", "Choose another file name"))
             return
         parts = self.parts()
         cuts = [a for a, _, _ in parts[1:]]
@@ -2931,13 +3319,18 @@ class Main(QMainWindow):
         names = part_paths(out, n)
         exist = [Path(f).name for f in names if os.path.exists(f)]
         if exist:
-            if QMessageBox.question(self, "文件已存在", f"{'、'.join(exist[:3])}{' 等' if len(exist) > 3 else ''} 已经存在，覆盖吗？",
+            if QMessageBox.question(self, L("文件已存在", "File exists"), L(f"{'、'.join(exist[:3])}{' 等' if len(exist) > 3 else ''} 已经存在，覆盖吗？", f"{', '.join(exist[:3])}{' and more' if len(exist) > 3 else ''} already exist. Overwrite?"),
                                     QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
                 return
-        Path(names[0]).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            Path(names[0]).parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            QMessageBox.warning(self, L("存不了", "Can't save"), L(f"这个保存位置用不了：\n{Path(names[0]).parent}\n\n检查硬盘是否接好，或点「更改…」换个位置。", f"This location can't be used:\n{Path(names[0]).parent}\n\nCheck that the drive is connected, or click “Change…”."))
+            return
         self.player.pause = True
-        for b in (self.btn_open, self.btn_analyze, self.btn_clear):
+        for b in (self.btn_open, self.btn_analyze, self.btn_clear, self.btn_lang):
             b.setEnabled(False)
+        self.export_dirty, self.dirty = self.dirty, False   # 导出中又改的，会重新记成没导出
         self.export_parts = n
         self.export_out = out
         self.export_worker = ExportWorker(self.video, [(s.start, s.end) for s in kept], out, self.info, cuts, pick, merge)
@@ -2945,8 +3338,10 @@ class Main(QMainWindow):
             w.setVisible(False)
         self.box_exp.setVisible(True)
         self.btn_cancel_export.setVisible(True)
+        self._lock_edit(True)
+        self._show_split_hint()
         self.exp_t0, self.exp_p = time.perf_counter(), 0.0
-        self.on_export_progress(0.0, "准备中…")
+        self.on_export_progress(0.0, L("准备中…", "Preparing…"))
         self.exp_timer.start(1000)
         self.export_worker.progress.connect(self.on_export_progress)
         self.export_worker.done.connect(self.on_exported)
@@ -2960,8 +3355,9 @@ class Main(QMainWindow):
         self.progress.setValue(int(p * 1000))
         name = text.rsplit(" ", 1)[0] if text.endswith("%") else text
         self.lbl_exp_stage.setText(f"<b>{name}</b>　{p:.0%}")
-        stages = ["准备", "生成画面", "处理声音", f"合成 {self.export_parts} 个文件" if self.export_parts > 1 else "合成成片"]
-        cur = 3 if "合成" in text else 2 if "声音" in text else 1 if "画面" in text else 4 if "完成" in text else 0
+        stages = [L("准备", "Prepare"), L("生成画面", "Video"), L("处理声音", "Audio"), L(f"合成 {self.export_parts} 个文件", f"Finish {self.export_parts} files") if self.export_parts > 1 else L("合成成片", "Finish")]
+        steps = ((3, ("合成", "Finishing")), (2, ("声音", "audio")), (1, ("画面", "video")), (4, ("完成", "Done")))
+        cur = next((i for i, words in steps if any(x in text for x in words)), 0)
         self.lbl_exp_steps.setText("　　".join(
             f"<span style='color:#3DDC97'>✓ {t}</span>" if i < cur else
             f"<b style='color:#FFFFFF'>● {t}</b>" if i == cur else f"○ {t}" for i, t in enumerate(stages)))
@@ -2972,32 +3368,43 @@ class Main(QMainWindow):
             return
         el = time.perf_counter() - self.exp_t0
         rem = el * (1 - self.exp_p) / self.exp_p if self.exp_p > 0.05 else None
-        self.lbl_exp_time.setText(f"已用 {human(el)}　·　约剩 <b>{human(rem)}</b>")
+        self.lbl_exp_time.setText(L(f"已用 {human(el)}　·　约剩 <b>{human(rem)}</b>", f"{human(el)} elapsed · about <b>{human(rem)}</b> left"))
+
+    def _lock_edit(self, v):
+        """导出中：左右两栏变灰、不能改，预览照样能播放。"""
+        for w in (self.left_scroll, self.right_panel):
+            w.setEnabled(not v)
+            fx = QGraphicsOpacityEffect(w) if v else None
+            if fx:
+                fx.setOpacity(0.5)
+            w.setGraphicsEffect(fx)
+        self.slider.locked = v
 
     def cancel_export(self):
         if self.export_worker:
             self.export_worker.cancel = True
-            self.lbl_exp_stage.setText("<b>正在取消…</b>　已做好的部分会保留")
+            self.lbl_exp_stage.setText(L("<b>正在取消…</b>　已做好的部分会保留", "<b>Cancelling…</b> Finished parts are kept"))
 
     def _export_ui_back(self):
         self.export_worker = None
+        self._lock_edit(False)
         self.exp_timer.stop()
         self.box_exp.setVisible(False)
         self.btn_cancel_export.setVisible(False)
         for w in (self.box_save, self.box_split, self.box_sum, self.btn_export):
             w.setVisible(True)
-        for b in (self.btn_open, self.btn_analyze, self.btn_clear):
+        for b in (self.btn_open, self.btn_analyze, self.btn_clear, self.btn_lang):
             b.setEnabled(True)
         self.update_summary()
 
     def on_exported(self, enc, secs, outs):
         """导出完成：不弹窗，底栏显示一条提示，可以继续操作。"""
         self._export_ui_back()
-        name = Path(outs[0]).name if len(outs) == 1 else f"{len(outs)} 个文件"
+        name = Path(outs[0]).name if len(outs) == 1 else L(f"{len(outs)} 个文件", many(len(outs), 'file'))
         short = name if len(name) <= 18 else name[:8] + "…" + name[-8:]
         self.lbl_toast.setToolTip(str(outs[0]) if len(outs) == 1 else str(Path(outs[0]).parent))
-        self.lbl_toast.setText(f"<b>✓ 已导出 {short}</b><br>用时 {fmt(secs)}　"
-                               "<a href='dir' style='color:#EEF1F5'>打开文件夹</a>　<a href='play' style='color:#EEF1F5'>播放</a>")
+        self.lbl_toast.setText(f"<b>✓ {L('已导出', 'Exported')} {short}</b><br>{L('用时 ', '')}{fmt(secs)}　"
+                               f"<a href='dir' style='color:#EEF1F5'>{L('打开文件夹', 'Open folder')}</a>　<a href='play' style='color:#EEF1F5'>{L('播放', 'Play')}</a>")
         self.show_toast(True)
         self.last_export = outs[0]
         try:  # 不留痕：导出成功后删掉这个视频的分析缓存
@@ -3016,16 +3423,29 @@ class Main(QMainWindow):
         else:
             os.startfile(f)
 
-    def on_export_failed(self, msg):
+    def on_export_failed(self, msg, detail=""):
         self._export_ui_back()
+        self.dirty = self.dirty or self.export_dirty
         if msg != "已取消":
-            QMessageBox.warning(self, "导出失败", msg + "\n\n已做好的部分都保留着，再点一次“导出成片”会接着做。")
+            self._fail(L("导出失败", "Export failed"), msg + L("\n\n已做好的部分都保留着，再点一次“导出成片”会接着做。",
+                                                          "\n\nFinished parts are kept. Click “Export” again to continue."), detail)
+
+    def _fail(self, title, text, detail):
+        box = QMessageBox(QMessageBox.Warning, title, text, QMessageBox.Ok, self)
+        if detail:
+            box.setDetailedText(detail)   # 英文技术信息默认收着，点“详细信息”才看得到
+        box.exec()
 
     # ================================================================ 关闭
     def closeEvent(self, e):
         if self.export_worker is not None:
-            if QMessageBox.question(self, "正在导出", "正在导出成片，确定要退出吗？",
+            if QMessageBox.question(self, L("正在导出", "Exporting"), L("正在导出成片，确定要退出吗？", "An export is running. Quit anyway?"),
                                     QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                e.ignore()
+                return
+        elif self.dirty or any(x[-1] for x in self.person_edits.values()):
+            if QMessageBox.question(self, L("还没导出", "Not exported yet"), L("勾选和分割还没导出，关掉就没了。确定要退出吗？", "Your selections and splits aren't exported and will be lost. Quit anyway?"),
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 e.ignore()
                 return
         for w in (self.analyze_worker, self.export_worker, *self.thumb_workers.values()):
@@ -3039,6 +3459,45 @@ class Main(QMainWindow):
         if self.player._p is not None:
             self.player.terminate()
         super().closeEvent(e)
+
+
+def apply_lang(code):
+    """定下界面语言；中文时对话框按钮也显示中文（是/否/取消）。"""
+    set_lang(code)
+    app = QApplication.instance()
+    tr = getattr(app, "zh_buttons", None)
+    if tr is None:
+        tr = app.zh_buttons = QTranslator(app)
+        tr.load("qtbase_zh_CN", QLibraryInfo.path(QLibraryInfo.TranslationsPath))
+    app.removeTranslator(tr)
+    if L(True, False):
+        app.installTranslator(tr)
+
+
+def set_taskbar_icon(hwnd, ico):
+    """商店版 Python 启动的程序，任务栏会显示成 Python 图标；给窗口单独登记名字和图标就正常了。"""
+    import ctypes
+    from uuid import UUID
+
+    class Key(ctypes.Structure):
+        _fields_ = [("fmtid", ctypes.c_byte * 16), ("pid", ctypes.c_ulong)]
+
+    class Value(ctypes.Structure):
+        _fields_ = [("vt", ctypes.c_ushort), ("pad", ctypes.c_ushort * 3), ("text", ctypes.c_wchar_p), ("pad2", ctypes.c_void_p)]
+
+    guid = lambda t: (ctypes.c_byte * 16).from_buffer_copy(UUID(t).bytes_le)
+    store = ctypes.c_void_p()
+    get = ctypes.windll.shell32.SHGetPropertyStoreForWindow
+    get.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    if get(hwnd, guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), ctypes.byref(store)) != 0:
+        return
+    vt = ctypes.cast(ctypes.cast(store, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+    put = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(vt[6])
+    run = f'"{Path(sys.executable).with_name("pythonw.exe")}" "{ROOT / "app" / "launch.pyw"}"'
+    for pid, text in ((2, run), (4, L("正脸剪辑", "Frontal Face Cut")), (3, f"{ico},0"), (5, "ZhengLian.App.2")):   # 固定到任务栏后的启动命令、名字、图标、标识
+        k = Key(guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid)
+        put(store, ctypes.byref(k), ctypes.byref(Value(31, (0, 0, 0), text, None)))
+    ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vt[2])(store)   # 用完释放
 
 
 class JumpStyle(QProxyStyle):
@@ -3058,16 +3517,17 @@ def main():
         except Exception:
             pass
     app = QApplication(sys.argv)
-    from PySide6.QtCore import QLibraryInfo, QTranslator
-    tr = QTranslator(app)
-    if tr.load("qtbase_zh_CN", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
-        app.installTranslator(tr)  # 对话框按钮显示中文（是/否/取消）
     app.setStyle(JumpStyle(app.style()))
     ico = ROOT / "assets" / "zhenglian.ico"
     if ico.exists():
         app.setWindowIcon(QIcon(str(ico)))  # 任务栏、窗口、对话框统一用这个图标
     app.setStyleSheet(STYLE)
     w = Main()
+    if sys.platform == "win32" and ico.exists():
+        try:
+            set_taskbar_icon(int(w.winId()), ico)
+        except Exception:
+            pass   # 只影响图标，不耽误用
     w.showMaximized()
     QTimer.singleShot(50, w.player.get)  # 窗口先出来，再在后台加载播放器
     if len(sys.argv) <= 1:

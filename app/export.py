@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .engine import NO_WINDOW, VideoInfo
+from .lang import L, UserError
 
 PARALLEL = 4      # 同时编码的画面块数
 AUDIO_PARALLEL = 4
@@ -112,7 +113,7 @@ def export(src: str, segs: list[tuple[float, float]], out: str, info: VideoInfo,
         parts = [[s for p in parts for s in p]]
     outs = part_paths(out, len(parts))   # 按导出顺序编号，不用原来的段号
     if not parts:
-        raise RuntimeError("没有可导出的片段")
+        raise UserError(L("没有可导出的片段", "Nothing to export"))
     fsegs = [s for p in parts for s in p]
     step = max(1, int(PIECE_SEC * fps))
     pieces = sorted({(fa + k, min(fb, fa + k + step)) for fa, fb in fsegs for k in range(0, fb - fa, step)})
@@ -131,7 +132,7 @@ def export(src: str, segs: list[tuple[float, float]], out: str, info: VideoInfo,
         with lock:
             p = 0.80 * st["v"] / total_frames + 0.12 * st["a"] / len(fsegs)
         if text is None:
-            text = f"正在生成画面 {st['v'] / total_frames:.0%}" if st["v"] < total_frames else "正在处理声音…"
+            text = L(f"正在生成画面 {st['v'] / total_frames:.0%}", f"Encoding video {st['v'] / total_frames:.0%}") if st["v"] < total_frames else L("正在处理声音…", "Processing audio…")
         progress(min(0.92, p), text)
 
     def video_piece(ab):
@@ -188,18 +189,18 @@ def export(src: str, segs: list[tuple[float, float]], out: str, info: VideoInfo,
 
     threading.Thread(target=watch, daemon=True).start()
     try:
-        report("准备中…")
+        report(L("准备中…", "Preparing…"))
         with ThreadPoolExecutor(PARALLEL) as vex, ThreadPoolExecutor(AUDIO_PARALLEL) as aex:
             fa = [aex.submit(audio_piece, s) for s in fsegs] if info.has_audio else []
             fp = [aex.submit(audio_part, k, fa) for k in range(len(parts))] if info.has_audio else []
             for r in vex.map(video_piece, pieces):
                 pass
             if progress and fp and not all(f.done() for f in fp):
-                progress(0.92, "正在处理声音…")
+                progress(0.92, L("正在处理声音…", "Processing audio…"))
             for f in fa + fp:
                 f.result()
         for k, (part, o) in enumerate(zip(parts, outs)):
-            label = f"正在合成文件 {k + 1}/{len(parts)}…" if len(parts) > 1 else "正在合成成片…"
+            label = L(f"正在合成文件 {k + 1}/{len(parts)}…", f"Finishing file {k + 1}/{len(parts)}…") if len(parts) > 1 else L("正在合成成片…", "Finishing…")
             if progress:
                 progress(0.92 + 0.08 * k / len(parts), label)
             vl = tmp / f"vlist{k}.txt"
@@ -212,7 +213,7 @@ def export(src: str, segs: list[tuple[float, float]], out: str, info: VideoInfo,
             cmd += ["-movflags", "+faststart", o]
             _run(cmd, procs, stop)
         if progress:
-            progress(1.0, "完成")
+            progress(1.0, L("完成", "Done"))
         shutil.rmtree(tmp, ignore_errors=True)  # 成功才删；失败或取消时留着，下次接着做
         return ("NVENC" if gpu else "CPU"), outs
     finally:

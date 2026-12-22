@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .lang import L
+
 SIM_RECOG = 0.40   # 单帧认出是目标
 SIM_TRACK = 0.15   # 同一条连续轨迹里，侧脸也认作目标的最低相似度
 SNAP = 0.6         # 片段边界离镜头切换点这么近时，贴到切换点上
@@ -30,6 +32,13 @@ def face_h(d, i) -> float:
     """脸高，统一换算到短边 1080。"""
     w, h = (int(x) for x in d["size"])
     return float(d["box"][i][3] - d["box"][i][1]) * 1080 / max(1, min(w, h))
+
+
+def face_hs(d, idx) -> np.ndarray:
+    """一次算一批脸高，换算方法和 face_h 一样。"""
+    w, h = (int(x) for x in d["size"])
+    b = d["box"][idx]
+    return (b[:, 3] - b[:, 1]).astype(np.float64) * 1080 / max(1, min(w, h))
 
 
 @dataclass
@@ -189,12 +198,8 @@ def lock(d, ref, tid=None):
 
 def frame_states(d, target, rules: Rules):
     """每个采样帧：2=目标正脸，1=目标在但不是正脸，0=目标不在。"""
-    st = np.zeros(len(target), int)
-    for n, i in enumerate(target):
-        if i < 0 or face_h(d, i) < rules.min_face:
-            continue
-        st[n] = 2 if abs(d["yaw"][i]) <= rules.yaw and abs(d["pitch"][i]) <= rules.pitch else 1
-    return st
+    r = frame_reasons(d, target, rules)
+    return np.where(r == FRONT, 2, np.where((r == SIDE) | (r == PITCH), 1, 0))
 
 
 def segments(d, target, rules: Rules, cuts=None) -> list[Segment]:
@@ -260,17 +265,11 @@ ABSENT, SIDE, PITCH, FRONT, FAR_CODE = 0, 1, 2, 3, 4
 def frame_reasons(d, target, rules: Rules) -> np.ndarray:
     """每个采样帧的原因码：ABSENT 不在，SIDE 侧脸，PITCH 抬低头，FRONT 正脸，FAR_CODE 远景（脸太小）。"""
     out = np.full(len(target), ABSENT, int)
-    for n, i in enumerate(target):
-        if i < 0:
-            continue
-        if face_h(d, i) < rules.min_face:
-            out[n] = FAR_CODE
-        elif abs(d["yaw"][i]) > rules.yaw:
-            out[n] = SIDE
-        elif abs(d["pitch"][i]) > rules.pitch:
-            out[n] = PITCH
-        else:
-            out[n] = FRONT
+    n = np.where(target >= 0)[0]
+    i = target[n]
+    out[n] = np.where(face_hs(d, i) < rules.min_face, FAR_CODE,
+                      np.where(np.abs(d["yaw"][i]) > rules.yaw, SIDE,
+                               np.where(np.abs(d["pitch"][i]) > rules.pitch, PITCH, FRONT)))
     return out
 
 
@@ -283,16 +282,16 @@ def explain(d, target, reasons, segs: list[Segment], rules: Rules, t: float) -> 
     n = min(len(target) - 1, max(0, int(t * fps)))
     for s in segs:
         if s.start <= t < s.end:
-            return ("✓ 成片", KEEP) if s.keep else ("○ 未选", UNSEL)
+            return (L("✓ 成片", "✓ in result"), KEEP) if s.keep else (L("○ 未选", "○ not selected"), UNSEL)
     r = int(reasons[n])
     i = int(target[n])
     if r == ABSENT:
-        return "✂ 不在画面", CUT
+        return L("✂ 不在画面", "✂ not in frame"), CUT
     if r == FAR_CODE:
-        return "✂ 远景", CUT
+        return L("✂ 远景", "✂ distant shot"), CUT
     yaw, pitch = float(d["yaw"][i]), float(d["pitch"][i])
     if r == SIDE:
-        return f"✂ 侧脸 {abs(yaw):.0f}°（限 {rules.yaw:.0f}°）", CUT
+        return L(f"✂ 侧脸 {abs(yaw):.0f}°（限 {rules.yaw:.0f}°）", f"✂ side {abs(yaw):.0f}° (max {rules.yaw:.0f}°)"), CUT
     if r == PITCH:
-        return f"✂ {'低头' if pitch > 0 else '抬头'} {abs(pitch):.0f}°（限 {rules.pitch:.0f}°）", CUT
-    return "✂ 正脸太短", CUT
+        return L(f"✂ {'低头' if pitch > 0 else '抬头'} {abs(pitch):.0f}°（限 {rules.pitch:.0f}°）", f"✂ {'down' if pitch > 0 else 'up'} {abs(pitch):.0f}° (max {rules.pitch:.0f}°)"), CUT
+    return L("✂ 正脸太短", "✂ too short"), CUT
