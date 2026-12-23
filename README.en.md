@@ -8,6 +8,23 @@ Steps: import a video → analyze → choose the person → set the frontal rule
 
 The interface is in Chinese and English. It starts in Chinese: click **English** at the top right to switch. Your selections and splits are kept.
 
+## Why use it
+
+- **Saves time**: no scrubbing through the timeline. It lists the clips where the chosen person faces the camera
+- **Keeps only the person you want**: lock onto one person when several are in the video
+- **You set the standard**: adjust the left/right and up/down angles and the strictness
+- **One app from start to finish**: select, split, preview and export in the same place
+- **Runs locally**: videos are analyzed on your own computer, with no upload
+
+## Works well with FaceFusion
+
+Use this tool to pick the frontal clips first, then process them in [FaceFusion](https://github.com/facefusion/facefusion):
+
+- Fewer frames to process, so it takes less time
+- Fewer profile views and steep up/down angles, which are usually more prone to artifacts
+
+The two programs are independent and installed separately. This project is not affiliated with FaceFusion. Only process footage of people who have given their consent, and label the result as AI-processed when you publish it.
+
 ## Requirements
 
 - Windows 10/11, Python 3.12
